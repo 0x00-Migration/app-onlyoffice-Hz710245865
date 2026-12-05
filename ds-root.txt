@@ -1,0 +1,1 @@
+vendor/documentserver-v10.0.0/var/www/onlyoffice/documentserver

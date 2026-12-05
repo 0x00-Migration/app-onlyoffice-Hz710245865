@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>ONLYOFFICE Docs</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { margin: 24px; font: 14px/1.5 system-ui, sans-serif; color: #1f1d26; background: #f6f5fa; }
+      @media (prefers-color-scheme: dark) { body { color: #e8e6f0; background: #1f1d26; } }
+    </style>
+  </head>
+  <body>
+    <p>Dopame 的 iframe 页面拿不到应用后端（transport.port 为空，请求会变成 no network; refused）。编辑器改在主窗口打开。</p>
+    <p id="status">正在打开文档编辑器…</p>
+    <script>
+      location.replace('/open?fileType=docx&lang=zh-CN');
+    </script>
+  </body>
+</html>

@@ -1,22 +1,32 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="color-scheme" content="light dark" />
-    <title>My App</title>
+    <title>ONLYOFFICE Docs</title>
     <style>
-      :root { color-scheme: light dark }
-      body { margin: 0; padding: 32px; font: 15px/1.5 system-ui, sans-serif; color: #1f1d26; background: #f6f5fa }
-      h1 { margin: 0 0 8px; font-size: 22px }
+      :root { color-scheme: light dark; }
+      html, body { margin: 0; height: 100%; overflow: hidden; }
+      body { display: flex; flex-direction: column; font: 14px/1.4 system-ui, sans-serif; color: #1f1d26; background: #f6f5fa; }
+      header { flex: 0 0 auto; display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #d9d6e3; }
+      header h1 { margin: 0; font-size: 15px; font-weight: 650; }
+      header p { margin: 0; flex: 1; font-size: 12px; opacity: 0.8; }
+      #editor { flex: 1 1 auto; min-height: 0; background: #fff; }
+      #editor iframe { border: 0; }
       @media (prefers-color-scheme: dark) {
-        body { color: #e8e6f0; background: #1f1d26 }
+        body { color: #e8e6f0; background: #1f1d26; }
+        header { border-bottom-color: #3a3648; }
+        #editor { background: #111; }
       }
     </style>
   </head>
   <body>
-    <h1>My App</h1>
-    <p data-i18n="intro"></p>
-    <p id="status"></p>
+    <header>
+      <h1>ONLYOFFICE Docs</h1>
+      <p id="status">正在加载现成编辑器构建（v10.0.0）…</p>
+    </header>
+    <div id="editor"></div>
+    <script src="/web-apps/apps/api/documents/api.js"></script>
     <script type="module" src="./src/main.js"></script>
   </body>
 </html>
