@@ -19,8 +19,10 @@ import {
 const appDir = path.dirname(fileURLToPath(import.meta.url))
 // Nested layout (working project): this file is in <repo>/app. Flat layout (submission repo):
 // this file is at the repo root.
+// Nested working tree: this file lives in <repo>/app (vendor may be a symlink).
+// Flat claim repo: this file lives at the repo root next to vendor/.
 const realRepo =
-  path.basename(appDir) === 'app' && !existsSync(path.join(appDir, 'vendor'))
+  path.basename(appDir) === 'app' && existsSync(path.join(appDir, 'acde.config.jsonc'))
     ? path.resolve(appDir, '..')
     : appDir
 const realBackend = path.join(appDir, '.acde', 'backend')

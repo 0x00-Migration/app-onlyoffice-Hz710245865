@@ -150,13 +150,23 @@ try {
       const name = fileNameForKey(data.key)
       if (!src || !name || !docsRoot) return
       const dest = path.join(docsRoot, name)
-      const tmp = dest + '.tmp'
+      const srcStat = fs.statSync(src)
+      if (srcStat.size < 32) return
+      if (fs.existsSync(dest)) {
+        const destStat = fs.statSync(dest)
+        if (destStat.mtimeMs > srcStat.mtimeMs && destStat.size >= 32) {
+          log('skip older source ' + name + ' key=' + data.key + ' status=' + data.status)
+          return
+        }
+      }
+      const tmp = dest + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(16).slice(2) + '.tmp'
       fs.copyFileSync(src, tmp)
       if (fs.statSync(tmp).size >= 32) {
-        fs.copyFileSync(tmp, dest)
-        log('saved ' + name + ' from ' + src + ' key=' + data.key)
+        fs.renameSync(tmp, dest)
+        log('saved ' + name + ' from ' + src + ' key=' + data.key + ' status=' + data.status)
+      } else {
+        try { fs.unlinkSync(tmp) } catch (_) {}
       }
-      try { fs.unlinkSync(tmp) } catch (_) {}
     } catch (e) { log('ingest failed ' + e) }
   }
 

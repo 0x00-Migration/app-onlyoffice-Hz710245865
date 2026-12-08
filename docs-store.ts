@@ -1,13 +1,16 @@
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   unlinkSync,
   watch,
   writeFileSync,
 } from 'node:fs'
-import { copyFile, mkdir, stat } from 'node:fs/promises'
+import { copyFile, mkdir, rename, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { resolveDataRoot } from './paths'
 
@@ -64,21 +67,68 @@ export function normalizeStoredType(fileType: string): string {
   return 'docx'
 }
 
-function loadKeys() {
-  keyToFile.clear()
-  try {
-    const raw = JSON.parse(readFileSync(keysFile, 'utf8')) as Record<string, string>
-    for (const [k, v] of Object.entries(raw)) keyToFile.set(k, v)
-  } catch {
-    // first run
+function sleepSyncMs(ms: number) {
+  if (typeof Bun !== 'undefined' && typeof Bun.sleepSync === 'function') {
+    Bun.sleepSync(ms)
+    return
+  }
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    // busy wait fallback for non-Bun runners
   }
 }
 
-function persistKeys() {
+function withKeysLock<T>(fn: () => T): T {
+  mkdirSync(docsRoot, { recursive: true })
+  const lockPath = keysFile + '.lock'
+  const started = Date.now()
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx')
+      try {
+        return fn()
+      } finally {
+        try {
+          closeSync(fd)
+        } catch {
+          // ignore
+        }
+        try {
+          unlinkSync(lockPath)
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err) {
+      if (Date.now() - started > 5000) throw err
+      sleepSyncMs(5)
+    }
+  }
+}
+
+function readKeysFile(): Record<string, string> {
+  try {
+    const raw = JSON.parse(readFileSync(keysFile, 'utf8')) as Record<string, string>
+    if (!raw || typeof raw !== 'object') return {}
+    return raw
+  } catch {
+    return {}
+  }
+}
+
+function loadKeys() {
+  keyToFile.clear()
+  for (const [k, v] of Object.entries(readKeysFile())) keyToFile.set(k, v)
+}
+
+function persistKeysUnlocked() {
   const obj: Record<string, string> = {}
   for (const [k, v] of keyToFile) obj[k] = v
   mkdirSync(docsRoot, { recursive: true })
-  writeFileSync(keysFile, JSON.stringify(obj, null, 2) + '\n')
+  const tmp =
+    keysFile + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(16).slice(2) + '.tmp'
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n')
+  renameSync(tmp, keysFile)
 }
 
 function logSave(line: string) {
@@ -87,11 +137,22 @@ function logSave(line: string) {
 }
 
 export function rememberKey(key: string, fileName: string) {
-  keyToFile.set(key, fileName)
-  persistKeys()
+  withKeysLock(() => {
+    // Re-read + merge so another window's keys survive multi-process backends.
+    const disk = readKeysFile()
+    keyToFile.clear()
+    for (const [k, v] of Object.entries(disk)) keyToFile.set(k, v)
+    keyToFile.set(key, fileName)
+    persistKeysUnlocked()
+  })
 }
 
 export function fileNameForKey(key: string): string | null {
+  // Save paths need the latest map; refresh from disk under the same lock protocol.
+  withKeysLock(() => {
+    const disk = readKeysFile()
+    for (const [k, v] of Object.entries(disk)) keyToFile.set(k, v)
+  })
   if (keyToFile.has(key)) return keyToFile.get(key) || null
   const stripped = key.replace(/_\d+$/, '')
   if (stripped !== key && keyToFile.has(stripped)) return keyToFile.get(stripped) || null
@@ -117,6 +178,10 @@ export function keyBelongsToDocument(key: string, idRaw: string, fileTypeRaw: st
 }
 
 export function listRememberedKeys(): Record<string, string> {
+  withKeysLock(() => {
+    const disk = readKeysFile()
+    for (const [k, v] of Object.entries(disk)) keyToFile.set(k, v)
+  })
   const obj: Record<string, string> = {}
   for (const [k, v] of keyToFile) obj[k] = v
   return obj
@@ -172,34 +237,105 @@ export function resolveCacheUrlToPath(urlStr: string): string | null {
   return full
 }
 
-export async function ingestOutput(key: string, outputPath: string): Promise<string | null> {
+const commitChains = new Map<string, Promise<unknown>>()
+const lastCommitMeta = new Map<
+  string,
+  { key: string; status: number; size: number; srcMtimeMs: number; at: number }
+>()
+
+async function withDocCommitLock<T>(fileName: string, fn: () => Promise<T>): Promise<T> {
+  const prev = commitChains.get(fileName) || Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tracked = prev.then(() => gate)
+  commitChains.set(fileName, tracked)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (commitChains.get(fileName) === tracked) commitChains.delete(fileName)
+  }
+}
+
+export async function ingestOutput(
+  key: string,
+  outputPath: string,
+  opts: { status?: number; compensation?: boolean } = {},
+): Promise<string | null> {
   const fileName = fileNameForKey(key)
   if (!fileName) {
     logSave(`${new Date().toISOString()} skip unknown key=${key} path=${outputPath}`)
     return null
   }
-  const dest = path.join(docsRoot, fileName)
-  await mkdir(docsRoot, { recursive: true })
-  const tmp = dest + '.tmp'
-  await copyFile(outputPath, tmp)
-  try {
-    const st = await stat(tmp)
-    if (st.size < 32) {
-      logSave(`${new Date().toISOString()} skip tiny output ${tmp} size=${st.size}`)
+  return withDocCommitLock(fileName, async () => {
+    const dest = path.join(docsRoot, fileName)
+    await mkdir(docsRoot, { recursive: true })
+    if (!existsSync(outputPath)) {
+      logSave(`${new Date().toISOString()} skip missing output key=${key} path=${outputPath}`)
       return null
     }
-  } catch {
-    return null
-  }
-  await copyFile(tmp, dest)
-  try {
-    unlinkSync(tmp)
-  } catch {
-    // ignore
-  }
-  const st = await stat(dest)
-  logSave(`${new Date().toISOString()} saved ${fileName} from ${outputPath} key=${key} bytes=${st.size}`)
-  return dest
+    const srcStat = await stat(outputPath)
+    if (srcStat.size < 32) {
+      logSave(`${new Date().toISOString()} skip tiny output ${outputPath} size=${srcStat.size}`)
+      return null
+    }
+    const status = opts.status ?? 0
+    const prev = lastCommitMeta.get(fileName)
+    if (prev && prev.key === key && prev.status === 2 && status === 6 && prev.srcMtimeMs >= srcStat.mtimeMs) {
+      logSave(
+        `${new Date().toISOString()} skip stale status:6 after status:2 file=${fileName} key=${key}`,
+      )
+      return dest
+    }
+    if (existsSync(dest)) {
+      const destStat = await stat(dest)
+      // Never let an older snapshot clobber a newer committed file.
+      if (destStat.mtimeMs > srcStat.mtimeMs && destStat.size >= 32) {
+        logSave(
+          `${new Date().toISOString()} skip older source file=${fileName} key=${key} destMtime=${destStat.mtimeMs} srcMtime=${srcStat.mtimeMs}`,
+        )
+        return dest
+      }
+      if (opts.compensation && destStat.size >= srcStat.size && destStat.mtimeMs >= srcStat.mtimeMs) {
+        return dest
+      }
+    }
+    const tmp =
+      dest +
+      '.' +
+      process.pid +
+      '.' +
+      Date.now() +
+      '.' +
+      Math.random().toString(16).slice(2) +
+      '.tmp'
+    await copyFile(outputPath, tmp)
+    try {
+      await rename(tmp, dest)
+    } catch (err) {
+      try {
+        unlinkSync(tmp)
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+    const st = await stat(dest)
+    lastCommitMeta.set(fileName, {
+      key,
+      status,
+      size: st.size,
+      srcMtimeMs: srcStat.mtimeMs,
+      at: Date.now(),
+    })
+    logSave(
+      `${new Date().toISOString()} saved ${fileName} from ${outputPath} key=${key} status=${status || '-'} bytes=${st.size}`,
+    )
+    return dest
+  })
 }
 
 export async function handleCallbackBody(body: unknown): Promise<{ error: number; saved?: string }> {
@@ -210,7 +346,7 @@ export async function handleCallbackBody(body: unknown): Promise<{ error: number
     let src: string | null = rec.url ? resolveCacheUrlToPath(rec.url) : null
     if (!src || !existsSync(src)) src = findLatestOutput(rec.key)
     if (src && existsSync(src)) {
-      const saved = await ingestOutput(rec.key, src)
+      const saved = await ingestOutput(rec.key, src, { status: rec.status })
       return { error: 0, saved: saved || undefined }
     }
     logSave(`${new Date().toISOString()} callback status=${rec.status} key=${rec.key} missing output url=${rec.url}`)
@@ -253,7 +389,7 @@ export function startOutputWatcher() {
           if (!existsSync(full)) return
           const dir = path.basename(path.dirname(full))
           const key = dir.replace(/_\d+$/, '')
-          await ingestOutput(key, full)
+          await ingestOutput(key, full, { compensation: true })
         } catch (err) {
           logSave(`${new Date().toISOString()} watch error ${String(err)}`)
         }

@@ -347,10 +347,10 @@ const EDITOR_BOOT_SCRIPT = `<script>
       if (config.document.key) window.__dopameDocKey = config.document.key;
       window.postMessage(JSON.stringify({ command: 'openDocument', data: { doc: config.document } }), origin);
     }
-    if (window.__dopameDocKey && !window.__dopameForceSaveTimer) {
-      window.__dopameForceSaveTimer = setInterval(function () {
-        fetch('/api/forcesave?key=' + encodeURIComponent(window.__dopameDocKey), { method: 'POST' }).catch(function () {});
-      }, 15000);
+    // Do not spam Command Service forcesave every 15s per window (error:4 noise).
+    // DocService autoAssembly + explicit save / pagehide beacon remain.
+    if (window.__dopameDocKey && !window.__dopamePageHideSave) {
+      window.__dopamePageHideSave = true;
       window.addEventListener('pagehide', function () {
         try { navigator.sendBeacon('/api/forcesave?key=' + encodeURIComponent(window.__dopameDocKey)); } catch (e) {}
       });
@@ -464,6 +464,24 @@ async function serveCacheFile(urlPath: string): Promise<Response | null> {
   return null
 }
 
+function proxyWindowTag(request: Request, url: URL): string {
+  const fromHeader = request.headers.get('x-dopame-window') || request.headers.get('x-oo-window')
+  if (fromHeader) return fromHeader.slice(0, 64)
+  const user = url.searchParams.get('user')
+  if (user) return user.slice(0, 64)
+  const sid = url.searchParams.get('sid')
+  if (sid) return 'sid:' + sid.slice(0, 24)
+  return 'anon'
+}
+
+function shouldRewriteProxyText(pathname: string, contentType: string, _raw: Buffer): boolean {
+  // Keep Engine.IO / Socket.IO polling (/doc) and binary cache bodies byte-identical.
+  if (pathname === '/doc' || pathname === '/doc/' || pathname.startsWith('/doc/')) return false
+  if (pathname.startsWith('/cache/')) return false
+  const ct = contentType.toLowerCase()
+  return ct.includes('javascript') || ct.includes('json') || ct.startsWith('text/')
+}
+
 async function proxyDocService(request: Request, url: URL): Promise<Response> {
   if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
     // Direct fetch() of a WebSocket upgrade corrupts frames on this runtime.
@@ -471,12 +489,25 @@ async function proxyDocService(request: Request, url: URL): Promise<Response> {
     return new Response('websocket disabled', { status: 426 })
   }
   await dsReady
+  const started = Date.now()
+  const windowTag = proxyWindowTag(request, url)
+  const sid = url.searchParams.get('sid') || ''
   const headers = new Headers()
   request.headers.forEach((value, key) => {
     const k = key.toLowerCase()
-    if (k === 'host' || k === 'content-length' || k === 'connection' || k === 'upgrade') return
+    if (
+      k === 'host' ||
+      k === 'content-length' ||
+      k === 'connection' ||
+      k === 'upgrade' ||
+      k === 'accept-encoding'
+    ) {
+      return
+    }
     headers.set(key, value)
   })
+  // Bun fetch may auto-decompress; force identity so Content-Encoding matches bytes we forward.
+  headers.set('accept-encoding', 'identity')
   headers.set('host', url.host || 'acde.local')
   headers.set('x-forwarded-host', url.host || 'acde.local')
   headers.set('x-forwarded-proto', url.protocol.replace(':', '') || 'http')
@@ -486,23 +517,49 @@ async function proxyDocService(request: Request, url: URL): Promise<Response> {
     redirect: 'manual',
   }
   if (request.method !== 'GET' && request.method !== 'HEAD' && request.body) {
+    // Preserve raw POST body for Engine.IO polling; do not UTF-8 re-encode.
     init.body = request.body
     ;(init as { duplex?: string }).duplex = 'half'
   }
-  const res = await docServiceFetch(url.pathname + url.search, init)
+  let res: Response
+  try {
+    res = await docServiceFetch(url.pathname + url.search, init)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error(
+      `[oo-proxy] window=${windowTag} sid=${sid || '-'} ${request.method} ${url.pathname} error=${msg} ms=${Date.now() - started}`,
+    )
+    throw err
+  }
   const outHeaders = new Headers()
   res.headers.forEach((value, key) => {
     const k = key.toLowerCase()
-    if (k === 'transfer-encoding' || k === 'connection' || k === 'content-length') return
+    // Drop hop-by-hop and any encoding/length that may no longer match the body Bun gave us.
+    if (
+      k === 'transfer-encoding' ||
+      k === 'connection' ||
+      k === 'content-length' ||
+      k === 'content-encoding'
+    ) {
+      return
+    }
     outHeaders.set(key, value)
   })
+  const upstreamEncoding = res.headers.get('content-encoding') || ''
   const raw = Buffer.from(await res.arrayBuffer())
   let body: BodyInit = raw
-  if (raw.length < 2_000_000) {
+  const contentType = res.headers.get('content-type') || ''
+  if (raw.length < 2_000_000 && shouldRewriteProxyText(url.pathname, contentType, raw)) {
     const text = raw.toString('utf8')
     const rewritten = rewriteDocServiceUrls(text)
-    if (rewritten !== text) body = rewritten
+    if (rewritten !== text) {
+      body = rewritten
+      outHeaders.delete('content-length')
+    }
   }
+  console.log(
+    `[oo-proxy] window=${windowTag} sid=${sid || '-'} ${request.method} ${url.pathname}${url.search ? '?…' : ''} status=${res.status} enc=${upstreamEncoding || 'identity'} bytes=${raw.length} ms=${Date.now() - started}`,
+  )
   return new Response(body, { status: res.status, statusText: res.statusText, headers: outHeaders })
 }
 
