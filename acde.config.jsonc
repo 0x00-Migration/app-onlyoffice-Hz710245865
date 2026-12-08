@@ -12,7 +12,7 @@
   "entry": "/",
   "backend": {
     "entry": "server.ts",
-    "files": ["shell.html", "ds-root.txt", "work-root.txt", "ds-hook.cjs", "ds-preload.c", "ds-preload.so"]
+    "files": ["shell.html", "ds-root.txt", "work-root.txt", "ds-hook.cjs", "ds-preload.c", "ds-preload.so", "vendor/documentserver-v10.0.0"]
   },
   // capabilities: the system features the app uses. "fs": true gives the app's private folder and the folders the user
   // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
