@@ -9,6 +9,7 @@ import {
 } from 'node:fs'
 import { copyFile, mkdir, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { resolveDataRoot } from './paths'
 
 const TEMPLATES: Record<string, string> = {
   docx: 'new.docx',
@@ -34,7 +35,7 @@ const keyToFile = new Map<string, string>()
 let watching = false
 
 export function initDocsStore(root: string) {
-  workRoot = path.resolve(root)
+  workRoot = resolveDataRoot(path.resolve(root))
   docsRoot = path.join(workRoot, 'ds-data', 'docs')
   cacheData = path.join(workRoot, 'ds-data', 'cache', 'files', 'data')
   keysFile = path.join(docsRoot, 'keys.json')

@@ -131,6 +131,16 @@ export function resolveDsRoot(opts: ResolveOpts = {}): string {
   )
 }
 
+/**
+ * Writable state (ds-data, ds-logs). The installed package directory is
+ * read-only, so use the app data directory (ACDE_APP_DATA) when the platform
+ * provides one; otherwise keep writing next to the work root as before.
+ */
+export function resolveDataRoot(workRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.ACDE_APP_DATA?.trim()
+  return fromEnv ? path.resolve(fromEnv) : workRoot
+}
+
 export function resolveWorkRoot(opts: ResolveOpts = {}): string {
   const fromDir = path.resolve(opts.fromDir ?? defaultFromDir())
   const env = opts.env ?? process.env

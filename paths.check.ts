@@ -10,6 +10,7 @@ import {
   DS_BIN,
   DS_TREE,
   isDocServiceRoot,
+  resolveDataRoot,
   resolveDsRoot,
   resolveSidecar,
   resolveWorkRoot,
@@ -304,6 +305,10 @@ const emptyEnv = {}
     console.log('ok  real repo ds root is a DocService tree: ' + ds)
   }
 }
+
+// Writable state follows ACDE_APP_DATA (the installed package dir is read-only).
+eq('data root uses ACDE_APP_DATA', resolveDataRoot('/pkg/app', { ACDE_APP_DATA: '/data/app' }), '/data/app')
+eq('data root falls back to work root', resolveDataRoot('/pkg/app', {}), '/pkg/app')
 
 if (failed) {
   console.error(failed + ' failed')

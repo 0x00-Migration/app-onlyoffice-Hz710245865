@@ -4,7 +4,7 @@ import { handleCallbackBody, getDocsRoot } from './docs-store'
 import { open as fsOpen } from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
-import { resolveSidecar } from './paths'
+import { resolveDataRoot, resolveSidecar } from './paths'
 
 export type DocServiceTarget = {
   mode: 'unix' | 'tcp'
@@ -445,7 +445,7 @@ async function waitForTcp(origin: string, timeoutMs: number): Promise<boolean> {
   return false
 }
 
-function writeLocalConfig(workRoot: string, dsRoot: string, configDir: string) {
+function writeLocalConfig(workRoot: string, dsRoot: string, configDir: string, dataRoot: string) {
   mkdirSync(configDir, { recursive: true })
   mkdirSync(path.join(configDir, 'log4js'), { recursive: true })
   const srcDir = path.join(workRoot, 'ds-config')
@@ -458,10 +458,10 @@ function writeLocalConfig(workRoot: string, dsRoot: string, configDir: string) {
 
   const local = {
     log: { filePath: path.join(configDir, 'log4js', 'production.json') },
-    runtimeConfig: { filePath: path.join(workRoot, 'ds-data', 'runtime.json') },
-    storage: { fs: { folderPath: path.join(workRoot, 'ds-data', 'cache', 'files') } },
+    runtimeConfig: { filePath: path.join(dataRoot, 'ds-data', 'runtime.json') },
+    storage: { fs: { folderPath: path.join(dataRoot, 'ds-data', 'cache', 'files') } },
     license: {
-      license_file: path.join(workRoot, 'ds-data', 'license.lic'),
+      license_file: path.join(dataRoot, 'ds-data', 'license.lic'),
       packageType: 0,
     },
     queue: { type: 'memory' },
@@ -483,7 +483,7 @@ function writeLocalConfig(workRoot: string, dsRoot: string, configDir: string) {
             '/sdkjs-plugins': { path: path.join(dsRoot, 'sdkjs-plugins'), options: { maxAge: '7d' } },
             '/dictionaries': { path: path.join(dsRoot, 'dictionaries'), options: { maxAge: '7d' } },
             '/doc-store': {
-              path: path.join(workRoot, 'ds-data/docs'),
+              path: path.join(dataRoot, 'ds-data/docs'),
               options: { maxAge: 0, cacheControl: 'no-cache' },
             },
           },
@@ -527,6 +527,7 @@ async function spawnDocService(opts: {
   replaceSock?: boolean
 }): Promise<DocServiceTarget> {
   const { workRoot, dsRoot, runtimeRoot, useUnix } = opts
+  const dataRoot = resolveDataRoot(workRoot)
   const bin = path.join(dsRoot, 'server/DocService/docservice')
   if (!existsSync(bin)) throw new Error('DocService binary missing: ' + bin)
 
@@ -535,11 +536,11 @@ async function spawnDocService(opts: {
   const hook = resolveSidecar('ds-hook.cjs')
   if (!hook) throw new Error('ds-hook.cjs missing (looked upward from backend / app)')
   const configDir = path.join(runtimeRoot, 'runtime-config')
-  const logFile = path.join(workRoot, 'ds-logs', 'docservice.out')
-  mkdirSync(path.join(workRoot, 'ds-logs'), { recursive: true })
-  mkdirSync(path.join(workRoot, 'ds-data', 'callback-inbox'), { recursive: true })
+  const logFile = path.join(dataRoot, 'ds-logs', 'docservice.out')
+  mkdirSync(path.join(dataRoot, 'ds-logs'), { recursive: true })
+  mkdirSync(path.join(dataRoot, 'ds-data', 'callback-inbox'), { recursive: true })
   mkdirSync(runtimeRoot, { recursive: true })
-  writeLocalConfig(workRoot, dsRoot, configDir)
+  writeLocalConfig(workRoot, dsRoot, configDir, dataRoot)
 
   // Only the lock holder that decided to spawn may replace a stale socket.
   if (useUnix && opts.replaceSock && existsSync(sock)) {
@@ -560,9 +561,10 @@ async function spawnDocService(opts: {
     LD_LIBRARY_PATH: `${path.join(dsRoot, 'server/FileConverter/bin')}${process.env.LD_LIBRARY_PATH ? ':' + process.env.LD_LIBRARY_PATH : ''}`,
     SUPPRESS_NO_CONFIG_WARNING: '1',
     ONLYOFFICE_WORK_ROOT: workRoot,
-    ONLYOFFICE_DOCS_ROOT: path.join(workRoot, 'ds-data/docs'),
-    ONLYOFFICE_CACHE_ROOT: path.join(workRoot, 'ds-data/cache/files'),
-    ONLYOFFICE_CALLBACK_INBOX: path.join(workRoot, 'ds-data/callback-inbox'),
+    ONLYOFFICE_DATA_ROOT: dataRoot,
+    ONLYOFFICE_DOCS_ROOT: path.join(dataRoot, 'ds-data/docs'),
+    ONLYOFFICE_CACHE_ROOT: path.join(dataRoot, 'ds-data/cache/files'),
+    ONLYOFFICE_CALLBACK_INBOX: path.join(dataRoot, 'ds-data/callback-inbox'),
     ONLYOFFICE_LISTEN_PORT: '18000',
     ONLYOFFICE_CALLBACK_SOCK: callbackSockPath(runtimeRoot),
     ONLYOFFICE_CALLBACK_PORT: '18081',
@@ -714,8 +716,9 @@ export function ensureDocService(opts: { workRoot: string; dsRoot: string }): Pr
     const runtimeRoot = resolveRuntimeRoot(workRoot)
     lastWorkRoot = workRoot
     lastRuntimeRoot = runtimeRoot
+    const dataRoot = resolveDataRoot(workRoot)
     mkdirSync(runtimeRoot, { recursive: true })
-    mkdirSync(path.join(workRoot, 'ds-logs'), { recursive: true })
+    mkdirSync(path.join(dataRoot, 'ds-logs'), { recursive: true })
 
     const lock = await acquireStartLock(runtimeRoot)
     try {
@@ -731,7 +734,7 @@ export function ensureDocService(opts: { workRoot: string; dsRoot: string }): Pr
         started = true
         try {
           writeFileSync(
-            path.join(workRoot, 'ds-logs', 'docservice.out'),
+            path.join(dataRoot, 'ds-logs', 'docservice.out'),
             `${new Date().toISOString()} reused DocService mode=${existing.mode} pid=${existing.pid || '?'} socket=${existing.socket || ''} backendPid=${process.pid}\n`,
             { flag: 'a' },
           )
@@ -758,7 +761,7 @@ export function ensureDocService(opts: { workRoot: string; dsRoot: string }): Pr
       } catch (err) {
         try {
           writeFileSync(
-            path.join(workRoot, 'ds-logs', 'docservice.out'),
+            path.join(dataRoot, 'ds-logs', 'docservice.out'),
             `${new Date().toISOString()} unix listen failed: ${err}; falling back to 127.0.0.1:18000\n`,
             { flag: 'a' },
           )
