@@ -17,3 +17,4 @@ rm -rf vendor/documentserver-v10.0.0
 mkdir -p vendor/documentserver-v10.0.0
 dpkg-deb -x "$DEB" vendor/documentserver-v10.0.0
 echo "Extracted to vendor/documentserver-v10.0.0"
+bash "$ROOT/scripts/generate-fonts.sh"
