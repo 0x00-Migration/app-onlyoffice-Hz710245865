@@ -448,7 +448,11 @@ async function waitForTcp(origin: string, timeoutMs: number): Promise<boolean> {
 function writeLocalConfig(workRoot: string, dsRoot: string, configDir: string, dataRoot: string) {
   mkdirSync(configDir, { recursive: true })
   mkdirSync(path.join(configDir, 'log4js'), { recursive: true })
-  const srcDir = path.join(workRoot, 'ds-config')
+  // ds-config/ is not in the repo; the official package ships the same files under etc/ in the extracted deb.
+  const srcDir = [
+    path.join(workRoot, 'ds-config'),
+    path.resolve(dsRoot, '../../../../etc/onlyoffice/documentserver'),
+  ].find((dir) => existsSync(path.join(dir, 'default.json'))) ?? path.join(workRoot, 'ds-config')
   for (const name of ['default.json', 'production-linux.json']) {
     const src = path.join(srcDir, name)
     if (existsSync(src)) writeFileSync(path.join(configDir, name), readFileSync(src))
