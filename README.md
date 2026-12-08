@@ -10,6 +10,11 @@
 - 用 DocService 单进程模式，由应用后端在进程内拉起官方 DocService。
 - 打开时下载文档、保存时回调外壳，改为 unix 套接字上的进程内调用（`ds-preload.so` 把监听和回调改到套接字）。非 Linux 或 preload 不可用时回退到本机回环端口，仍由应用拉起。
 - 打开 autoAssembly 定时保存。
+- 路径解析集中到 `paths.ts`：从正在运行的后端文件向上找 `vendor/documentserver-v10.0.0` 或 `acde.config.jsonc`，同时支持应用文件在 `app/` 下和直接在仓库根两种布局；txt 里写的路径不存在时忽略。
+- 等待 DocService 开始监听的超时默认 180 秒（官方 Dopame OS 在 QEMU TCG + 9p 下冷启动较慢），socket 一就绪就继续；可用 `ONLYOFFICE_DOCSERVICE_LISTEN_TIMEOUT_MS` 覆盖。
+- 第 5 条（两个窗口协同）：两个窗口的后端用启动锁 `docservice.start.lock` 共用同一个 DocService，后启动的窗口先探测、健康就复用，不删别的窗口的 socket；DocService 以 detached 方式拉起。运行时文件优先放 `ACDE_APP_DATA` / `ONLYOFFICE_RUNTIME_ROOT`。
+- 「再开一个窗口」按钮（左下角）、菜单「协同 → 在新窗口打开同一文档」、快捷键 Ctrl+Shift+N 会通过 `open-document` 请求（`acde.config.jsonc` 已声明）新开一个窗口，并带上当前文档的 `key`；新窗口先等这个请求，再只取一次编辑器配置，用同一个 key 加入。
+- `/api/health` 增加诊断字段：backendPid、是否复用 / 拥有 DocService、socket inode、pid 文件、最近的编辑会话和 key。
 - x2t 等原生程序随官方 Linux 包带上，不在仓库里（超过 GitHub 单文件限制）。构建或运行前先执行 `scripts/fetch-documentserver.sh`。
 - 清单里「前端去掉帮助文档和多余词典后约 300 MB」是体积口径，不是把这些文件删掉。
 
@@ -24,7 +29,7 @@
 4. 从本机导入一个 docx 和一个 xlsx，打开后内容正确可编辑；改动后分别下载为 docx/xlsx 和 PDF，到本机用别的软件打开内容一致。
 5. 开两个窗口打开同一个文档，一个窗口输入的文字几秒内出现在另一个窗口，并显示另一位编辑者。
 
-当前进度：在开发云端环境中，第 1 到第 4 条已跑通；第 5 条在独立 `acdev dev` 会话里因 `apps.open is not supported in this session` 未通过。本地验证尚未做完。验收以主办方干净的 Dopame OS 为准。
+当前进度：在开发云端环境中，第 1 到第 4 条已跑通。第 5 条尚未通过：在官方 Dopame OS 上，第二个窗口出现过人数「2」（bob 和 tele），但两个窗口同时在线时没能核对第一个窗口，之后第二个窗口断线；「一个窗口输入、另一个窗口几秒内出现」还没有干净地测过一遍。Warning 弹窗 / OK 关不掉、文字重叠和连接抖动也还没修。验收以主办方干净的 Dopame OS 为准。
 
 ## 新功能
 - 暂无。

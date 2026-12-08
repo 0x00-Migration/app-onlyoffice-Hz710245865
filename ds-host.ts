@@ -1,16 +1,41 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { handleCallbackBody, getDocsRoot } from './docs-store'
 import { open as fsOpen } from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { resolveSidecar } from './paths'
 
 export type DocServiceTarget = {
   mode: 'unix' | 'tcp'
   origin: string
   socket?: string
   pid?: number
+  /** True when this backend process spawned DocService. */
+  owned?: boolean
+  /** True when we reused an already-healthy DocService instead of spawning. */
+  reused?: boolean
+}
+
+export type SocketMeta = {
+  path: string
+  inode: number | null
+  exists: boolean
+}
+
+export type DocServiceDiagnostics = {
+  backendPid: number
+  reused: boolean
+  ownedDocService: boolean
+  ownedCallbackGateway: boolean
+  target: DocServiceTarget
+  docServiceSocket: SocketMeta | null
+  callbackSocket: SocketMeta | null
+  pidFilePid: number | null
+  pidFileAlive: boolean
+  socketListeners: number[]
+  runtimeRoot: string
+  workRoot: string | null
 }
 
 let target: DocServiceTarget = {
@@ -20,11 +45,61 @@ let target: DocServiceTarget = {
 let child: ChildProcess | null = null
 let started = false
 let startPromise: Promise<DocServiceTarget> | null = null
+let lastReused = false
+let ownedDocService = false
+let ownedCallbackGateway = false
+let lastWorkRoot: string | null = null
+let lastRuntimeRoot: string | null = null
 
-const here = path.dirname(fileURLToPath(import.meta.url))
+/** Default listen wait for DocService after spawn. 20s is too short when the
+ *  ~252MB binary starts off 9p under QEMU TCG (official Dopame OS). waitForUnix /
+ *  waitForTcp still return as soon as the socket accepts, so fast hosts are not
+ *  delayed. Official acdev 0.1.3 may not pass env into the backend, so the
+ *  default itself must be long enough. Override with ONLYOFFICE_DOCSERVICE_LISTEN_TIMEOUT_MS. */
+export const DEFAULT_DOCSERVICE_LISTEN_TIMEOUT_MS = 180_000
 
-function callbackSockPath(workRoot: string): string {
-  return path.join(workRoot, 'ds-data', 'callback.sock')
+export function docServiceListenTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.ONLYOFFICE_DOCSERVICE_LISTEN_TIMEOUT_MS?.trim()
+  if (!raw) return DEFAULT_DOCSERVICE_LISTEN_TIMEOUT_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DOCSERVICE_LISTEN_TIMEOUT_MS
+  return n
+}
+
+/** Runtime files (socks, pid, lock, generated config). Prefer shared ACDE_APP_DATA when present. */
+export function resolveRuntimeRoot(workRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.ACDE_APP_DATA?.trim() || env.ONLYOFFICE_RUNTIME_ROOT?.trim()
+  if (fromEnv) {
+    try {
+      mkdirSync(fromEnv, { recursive: true })
+      return path.resolve(fromEnv)
+    } catch {
+      // fall through
+    }
+  }
+  const root = path.join(workRoot, 'ds-data')
+  mkdirSync(root, { recursive: true })
+  return root
+}
+
+function callbackSockPath(runtimeRoot: string): string {
+  return path.join(runtimeRoot, 'callback.sock')
+}
+
+function docServiceSockPath(runtimeRoot: string): string {
+  return path.join(runtimeRoot, 'docservice.sock')
+}
+
+function docServicePidPath(runtimeRoot: string): string {
+  return path.join(runtimeRoot, 'docservice.pid')
+}
+
+function startLockPath(runtimeRoot: string): string {
+  return path.join(runtimeRoot, 'docservice.start.lock')
+}
+
+function ownerPath(runtimeRoot: string): string {
+  return path.join(runtimeRoot, 'docservice.owner.json')
 }
 
 let fileGatewayUnix = false
@@ -71,32 +146,197 @@ function handleFileGateway(req: http.IncomingMessage, res: http.ServerResponse) 
   res.end('not found')
 }
 
-export function startFileGateway(workRoot: string, alsoTcp: boolean) {
-  if (!fileGatewayUnix) {
-    const sock = callbackSockPath(workRoot)
-    mkdirSync(path.dirname(sock), { recursive: true })
+async function unixSockAccepts(sock: string, timeoutMs = 800): Promise<boolean> {
+  if (!sock || !existsSync(sock)) return false
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
     try {
-      unlinkSync(sock)
+      const res = await fetch('http://127.0.0.1/info', { unix: sock } as RequestInit & { unix: string })
+      if (res.status < 500) return true
     } catch {
-      // ignore
+      try {
+        const res = await fetch('http://127.0.0.1/', { unix: sock } as RequestInit & { unix: string })
+        void res
+        return true
+      } catch {
+        // not ready
+      }
     }
-    http.createServer(handleFileGateway).listen(sock)
-    fileGatewayUnix = true
+    await new Promise((r) => setTimeout(r, 100))
   }
-  if (alsoTcp && !fileGatewayTcp) {
-    http.createServer(handleFileGateway).listen(18081, '127.0.0.1')
-    fileGatewayTcp = true
+  return false
+}
+
+function socketMeta(sock: string | null | undefined): SocketMeta | null {
+  if (!sock) return null
+  try {
+    if (!existsSync(sock)) return { path: sock, inode: null, exists: false }
+    const st = statSync(sock)
+    return { path: sock, inode: Number(st.ino), exists: true }
+  } catch {
+    return { path: sock, inode: null, exists: false }
   }
 }
 
-function ensurePreloadSo(workRoot: string): string | null {
-  const candidates = [path.join(here, 'ds-preload.so'), path.join(workRoot, 'ds-data', 'ds-preload.so')]
-  for (const c of candidates) {
-    if (existsSync(c)) return c
+function findUnixSocketListeners(sockPath: string): number[] {
+  if (!sockPath || !existsSync('/proc')) return []
+  const found = new Set<number>()
+  let names: string[] = []
+  try {
+    names = readdirSync('/proc').filter((n) => /^\d+$/.test(n))
+  } catch {
+    return []
   }
-  const src = path.join(here, 'ds-preload.c')
-  const out = path.join(workRoot, 'ds-data', 'ds-preload.so')
-  if (!existsSync(src)) return null
+  for (const n of names) {
+    const pid = Number(n)
+    try {
+      for (const fd of readdirSync(`/proc/${n}/fd`)) {
+        try {
+          const link = readlinkSync(`/proc/${n}/fd/${fd}`)
+          if (link === sockPath || link.endsWith(sockPath)) found.add(pid)
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return [...found]
+}
+
+function readPidFile(pidFile: string): number | null {
+  try {
+    if (!existsSync(pidFile)) return null
+    const n = Number(readFileSync(pidFile, 'utf8').trim())
+    return Number.isFinite(n) && n > 0 ? n : null
+  } catch {
+    return null
+  }
+}
+
+function writeOwner(runtimeRoot: string, info: Record<string, unknown>) {
+  try {
+    writeFileSync(ownerPath(runtimeRoot), JSON.stringify({ ...info, at: new Date().toISOString() }, null, 2) + '\n')
+  } catch {
+    // ignore
+  }
+}
+
+type LockHandle = { release: () => void }
+
+async function acquireStartLock(runtimeRoot: string, timeoutMs = 60_000): Promise<LockHandle> {
+  const lockFile = startLockPath(runtimeRoot)
+  mkdirSync(path.dirname(lockFile), { recursive: true })
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const fd = openSync(lockFile, 'wx')
+      try {
+        writeSync(fd, String(process.pid))
+      } catch {
+        // ignore
+      }
+      return {
+        release: () => {
+          try {
+            closeSync(fd)
+          } catch {
+            // ignore
+          }
+          try {
+            unlinkSync(lockFile)
+          } catch {
+            // ignore
+          }
+        },
+      }
+    } catch {
+      try {
+        const holder = readPidFile(lockFile)
+        if (holder && !pidAlive(holder)) {
+          try {
+            unlinkSync(lockFile)
+          } catch {
+            // ignore
+          }
+          continue
+        }
+      } catch {
+        try {
+          unlinkSync(lockFile)
+        } catch {
+          // ignore
+        }
+        continue
+      }
+      await new Promise((r) => setTimeout(r, 100))
+    }
+  }
+  throw new Error('timeout acquiring DocService start lock')
+}
+
+/**
+ * Start the callback/doc-store unix gateway only when needed.
+ * Never unlink a healthy socket another backend may own.
+ */
+export async function startFileGateway(
+  runtimeRoot: string,
+  alsoTcp: boolean,
+  opts: { forceReplace?: boolean } = {},
+): Promise<{ owned: boolean }> {
+  let owned = ownedCallbackGateway
+  if (!fileGatewayUnix) {
+    const sock = callbackSockPath(runtimeRoot)
+    mkdirSync(path.dirname(sock), { recursive: true })
+    const healthy = !opts.forceReplace && (await unixSockAccepts(sock, 600))
+    if (healthy) {
+      // Another backend already serves callback.sock; reuse it.
+      fileGatewayUnix = true
+      owned = false
+      ownedCallbackGateway = false
+    } else {
+      if (existsSync(sock)) {
+        try {
+          unlinkSync(sock)
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        const server = http.createServer(handleFileGateway)
+        server.once('error', reject)
+        server.listen(sock, () => resolve())
+      })
+      fileGatewayUnix = true
+      owned = true
+      ownedCallbackGateway = true
+    }
+  }
+  if (alsoTcp && !fileGatewayTcp) {
+    await new Promise<void>((resolve, reject) => {
+      const server = http.createServer(handleFileGateway)
+      server.once('error', (err: NodeJS.ErrnoException) => {
+        if (err && err.code === 'EADDRINUSE') resolve()
+        else reject(err)
+      })
+      server.listen(18081, '127.0.0.1', () => resolve())
+    })
+    fileGatewayTcp = true
+  }
+  return { owned }
+}
+
+function ensurePreloadSo(workRoot: string, runtimeRoot?: string): string | null {
+  const extra = [path.join(workRoot, 'ds-data')]
+  if (runtimeRoot) extra.unshift(runtimeRoot)
+  const found = resolveSidecar('ds-preload.so', {
+    extraDirs: extra,
+  })
+  if (found) return found
+  const src = resolveSidecar('ds-preload.c')
+  const out = path.join(runtimeRoot || path.join(workRoot, 'ds-data'), 'ds-preload.so')
+  if (!src) return null
   try {
     mkdirSync(path.dirname(out), { recursive: true })
     const r = spawnSync('gcc', ['-shared', '-fPIC', '-O2', '-o', out, src, '-ldl'], { encoding: 'utf8' })
@@ -282,22 +522,27 @@ function writeLocalConfig(workRoot: string, dsRoot: string, configDir: string) {
 async function spawnDocService(opts: {
   workRoot: string
   dsRoot: string
+  runtimeRoot: string
   useUnix: boolean
+  replaceSock?: boolean
 }): Promise<DocServiceTarget> {
-  const { workRoot, dsRoot, useUnix } = opts
+  const { workRoot, dsRoot, runtimeRoot, useUnix } = opts
   const bin = path.join(dsRoot, 'server/DocService/docservice')
   if (!existsSync(bin)) throw new Error('DocService binary missing: ' + bin)
 
-  const sock = path.join(workRoot, 'ds-data', 'docservice.sock')
-  const pidFile = path.join(workRoot, 'ds-data', 'docservice.pid')
-  const hook = path.join(here, 'ds-hook.cjs')
-  const configDir = path.join(workRoot, 'ds-data', 'runtime-config')
+  const sock = docServiceSockPath(runtimeRoot)
+  const pidFile = docServicePidPath(runtimeRoot)
+  const hook = resolveSidecar('ds-hook.cjs')
+  if (!hook) throw new Error('ds-hook.cjs missing (looked upward from backend / app)')
+  const configDir = path.join(runtimeRoot, 'runtime-config')
   const logFile = path.join(workRoot, 'ds-logs', 'docservice.out')
   mkdirSync(path.join(workRoot, 'ds-logs'), { recursive: true })
   mkdirSync(path.join(workRoot, 'ds-data', 'callback-inbox'), { recursive: true })
+  mkdirSync(runtimeRoot, { recursive: true })
   writeLocalConfig(workRoot, dsRoot, configDir)
 
-  if (useUnix && existsSync(sock)) {
+  // Only the lock holder that decided to spawn may replace a stale socket.
+  if (useUnix && opts.replaceSock && existsSync(sock)) {
     try {
       unlinkSync(sock)
     } catch {
@@ -311,7 +556,7 @@ async function spawnDocService(opts: {
     NODE_CONFIG_DIR: configDir,
     NODE_DISABLE_COLORS: '1',
     APPLICATION_NAME: 'ONLYOFFICE',
-    PKG_NATIVE_CACHE_PATH: path.join(workRoot, 'ds-data/pkg-cache'),
+    PKG_NATIVE_CACHE_PATH: path.join(runtimeRoot, 'pkg-cache'),
     LD_LIBRARY_PATH: `${path.join(dsRoot, 'server/FileConverter/bin')}${process.env.LD_LIBRARY_PATH ? ':' + process.env.LD_LIBRARY_PATH : ''}`,
     SUPPRESS_NO_CONFIG_WARNING: '1',
     ONLYOFFICE_WORK_ROOT: workRoot,
@@ -319,30 +564,49 @@ async function spawnDocService(opts: {
     ONLYOFFICE_CACHE_ROOT: path.join(workRoot, 'ds-data/cache/files'),
     ONLYOFFICE_CALLBACK_INBOX: path.join(workRoot, 'ds-data/callback-inbox'),
     ONLYOFFICE_LISTEN_PORT: '18000',
-    ONLYOFFICE_CALLBACK_SOCK: callbackSockPath(workRoot),
+    ONLYOFFICE_CALLBACK_SOCK: callbackSockPath(runtimeRoot),
     ONLYOFFICE_CALLBACK_PORT: '18081',
+    ONLYOFFICE_RUNTIME_ROOT: runtimeRoot,
     NODE_OPTIONS: `--require ${hook}`,
   }
   if (useUnix) {
     env.ONLYOFFICE_LISTEN_SOCK = sock
-    const so = ensurePreloadSo(workRoot)
+    const so = ensurePreloadSo(workRoot, runtimeRoot)
     if (so) {
       env.LD_PRELOAD = so + (env.LD_PRELOAD ? ':' + env.LD_PRELOAD : '')
     }
   }
 
   const logFd = await fsOpen(logFile, 'a')
-  child = spawn(bin, [], {
+  // Keep a local handle. The previous child's 'exit' may still fire after a
+  // listen-timeout SIGTERM and would otherwise null the module-level `child`
+  // between spawn and `child.pid` (TypeError: null is not an object).
+  // Detach so a second window's backend can keep using DocService if this
+  // backend process exits first (acdev 0.1.3 starts one backend per window).
+  const proc = spawn(bin, [], {
     cwd: path.join(dsRoot, 'server/DocService'),
     env,
     stdio: ['ignore', logFd.fd, logFd.fd],
+    detached: true,
   })
+  child = proc
+  try {
+    proc.unref()
+  } catch {
+    // ignore
+  }
   await logFd.close()
-  const pid = child.pid
+  const pid = proc.pid
   if (pid) writeFileSync(pidFile, String(pid))
-  child.on('exit', (code, signal) => {
+  writeOwner(runtimeRoot, {
+    backendPid: process.pid,
+    docservicePid: pid || null,
+    socket: useUnix ? sock : null,
+    mode: useUnix ? 'unix' : 'tcp',
+  })
+  proc.on('exit', (code, signal) => {
     started = false
-    child = null
+    if (child === proc) child = null
     const line = `${new Date().toISOString()} docservice exit code=${code} signal=${signal}\n`
     try {
       writeFileSync(logFile, line, { flag: 'a' })
@@ -351,10 +615,19 @@ async function spawnDocService(opts: {
     }
   })
 
+  const listenTimeoutMs = docServiceListenTimeoutMs()
   if (useUnix) {
-    const ok = await waitForUnix(sock, 20000)
+    const ok = await waitForUnix(sock, listenTimeoutMs)
     if (ok) {
-      target = { mode: 'unix', origin: 'http://127.0.0.1:18000', socket: sock, pid }
+      target = {
+        mode: 'unix',
+        origin: 'http://127.0.0.1:18000',
+        socket: sock,
+        pid,
+        owned: true,
+        reused: false,
+      }
+      ownedDocService = true
       return target
     }
     try {
@@ -362,79 +635,180 @@ async function spawnDocService(opts: {
     } catch {
       // ignore
     }
-    child = null
+    if (child === proc) child = null
     throw new Error('DocService did not listen on unix socket in time')
   }
 
-  const ok = await waitForTcp('http://127.0.0.1:18000', 20000)
-  if (!ok) throw new Error('DocService did not listen on 127.0.0.1:18000 in time')
-  target = { mode: 'tcp', origin: 'http://127.0.0.1:18000', pid }
+  const ok = await waitForTcp('http://127.0.0.1:18000', listenTimeoutMs)
+  if (!ok) {
+    try {
+      if (pid && pidAlive(pid)) process.kill(pid, 'SIGTERM')
+    } catch {
+      // ignore
+    }
+    if (child === proc) child = null
+    throw new Error('DocService did not listen on 127.0.0.1:18000 in time')
+  }
+  target = { mode: 'tcp', origin: 'http://127.0.0.1:18000', pid, owned: true, reused: false }
+  ownedDocService = true
   return target
 }
 
+async function probeExistingDocService(
+  runtimeRoot: string,
+  dsRoot: string,
+): Promise<DocServiceTarget | null> {
+  const sock = docServiceSockPath(runtimeRoot)
+  const pidFile = docServicePidPath(runtimeRoot)
+  const pid = readPidFile(pidFile)
+
+  if (pid && pidAlive(pid) && isOurDocservice(pid, dsRoot)) {
+    if (existsSync(sock) && (await waitForUnix(sock, 2000))) {
+      return {
+        mode: 'unix',
+        origin: 'http://127.0.0.1:18000',
+        socket: sock,
+        pid,
+        owned: false,
+        reused: true,
+      }
+    }
+  }
+
+  // Sock may still be healthy even if pid file is stale/missing.
+  if (existsSync(sock) && (await waitForUnix(sock, 1500))) {
+    const listeners = findUnixSocketListeners(sock)
+    const live = listeners.find((p) => isOurDocservice(p, dsRoot)) || listeners[0] || pid || undefined
+    return {
+      mode: 'unix',
+      origin: 'http://127.0.0.1:18000',
+      socket: sock,
+      pid: live,
+      owned: false,
+      reused: true,
+    }
+  }
+
+  // TCP fallback probe (manual/dev only).
+  if (await waitForTcp('http://127.0.0.1:18000', 800)) {
+    return {
+      mode: 'tcp',
+      origin: 'http://127.0.0.1:18000',
+      pid: pid || undefined,
+      owned: false,
+      reused: true,
+    }
+  }
+  return null
+}
+
+/**
+ * Ensure one shared DocService for every backend window.
+ * Uses a work/runtime-dir lock because acdev 0.1.3 starts one backend per window
+ * and schema has no backend.lifetime=app.
+ */
 export function ensureDocService(opts: { workRoot: string; dsRoot: string }): Promise<DocServiceTarget> {
   if (startPromise) return startPromise
   startPromise = (async () => {
     const { workRoot, dsRoot } = opts
-    const pidFile = path.join(workRoot, 'ds-data', 'docservice.pid')
-    const sock = path.join(workRoot, 'ds-data', 'docservice.sock')
+    const runtimeRoot = resolveRuntimeRoot(workRoot)
+    lastWorkRoot = workRoot
+    lastRuntimeRoot = runtimeRoot
+    mkdirSync(runtimeRoot, { recursive: true })
+    mkdirSync(path.join(workRoot, 'ds-logs'), { recursive: true })
 
-    startFileGateway(workRoot, false)
-    stopLegacyFileServer()
-
-    if (existsSync(pidFile)) {
-      const pid = Number(readFileSync(pidFile, 'utf8').trim())
-      if (pid && pidAlive(pid) && isOurDocservice(pid, dsRoot)) {
-        if (existsSync(sock) && (await waitForUnix(sock, 1500))) {
-          target = { mode: 'unix', origin: 'http://127.0.0.1:18000', socket: sock, pid }
-          started = true
-          return target
-        }
-        // A leftover TCP listener is the old manual/unhooked sidecar; replace it.
-      }
-    }
-
-    // Drop leftover DocService processes so the preloaded one can bind.
+    const lock = await acquireStartLock(runtimeRoot)
     try {
-      const raw = existsSync('/proc')
-        ? readdirSync('/proc').filter((n) => /^\d+$/.test(n))
-        : []
-      for (const n of raw) {
-        const pid = Number(n)
-        if (!isOurDocservice(pid, dsRoot)) continue
-        if (pid === process.pid) continue
+      stopLegacyFileServer()
+
+      // Probe BEFORE touching sockets. Never unlink a healthy shared instance.
+      const existing = await probeExistingDocService(runtimeRoot, dsRoot)
+      if (existing) {
+        await startFileGateway(runtimeRoot, existing.mode === 'tcp', { forceReplace: false })
+        target = existing
+        lastReused = true
+        ownedDocService = false
+        started = true
         try {
-          process.kill(pid, 'SIGTERM')
+          writeFileSync(
+            path.join(workRoot, 'ds-logs', 'docservice.out'),
+            `${new Date().toISOString()} reused DocService mode=${existing.mode} pid=${existing.pid || '?'} socket=${existing.socket || ''} backendPid=${process.pid}\n`,
+            { flag: 'a' },
+          )
         } catch {
           // ignore
         }
+        return target
       }
-    } catch {
-      // ignore scan errors
-    }
-    await new Promise((r) => setTimeout(r, 500))
 
-    try {
-      const t = await spawnDocService({ workRoot, dsRoot, useUnix: true })
-      started = true
-      return t
-    } catch (err) {
+      // No healthy instance: this lock holder may replace stale socks and spawn.
+      await startFileGateway(runtimeRoot, false, { forceReplace: true })
+
       try {
-        writeFileSync(
-          path.join(workRoot, 'ds-logs', 'docservice.out'),
-          `${new Date().toISOString()} unix listen failed: ${err}; falling back to 127.0.0.1:18000\n`,
-          { flag: 'a' },
-        )
-      } catch {
-        // ignore
+        const t = await spawnDocService({
+          workRoot,
+          dsRoot,
+          runtimeRoot,
+          useUnix: true,
+          replaceSock: true,
+        })
+        lastReused = false
+        started = true
+        return t
+      } catch (err) {
+        try {
+          writeFileSync(
+            path.join(workRoot, 'ds-logs', 'docservice.out'),
+            `${new Date().toISOString()} unix listen failed: ${err}; falling back to 127.0.0.1:18000\n`,
+            { flag: 'a' },
+          )
+        } catch {
+          // ignore
+        }
+        await startFileGateway(runtimeRoot, true, { forceReplace: false })
+        const t = await spawnDocService({
+          workRoot,
+          dsRoot,
+          runtimeRoot,
+          useUnix: false,
+          replaceSock: false,
+        })
+        lastReused = false
+        started = true
+        return t
       }
-      startFileGateway(workRoot, true)
-      const t = await spawnDocService({ workRoot, dsRoot, useUnix: false })
-      started = true
-      return t
+    } finally {
+      lock.release()
     }
-  })()
+  })().catch((err) => {
+    startPromise = null
+    throw err
+  })
   return startPromise
+}
+
+export function getDocServiceDiagnostics(): DocServiceDiagnostics {
+  const workRoot = lastWorkRoot
+  const runtimeRoot = lastRuntimeRoot || (workRoot ? resolveRuntimeRoot(workRoot) : '')
+  const ds = getDocServiceTarget()
+  const sock = ds.socket || (runtimeRoot ? docServiceSockPath(runtimeRoot) : null)
+  const cb = runtimeRoot ? callbackSockPath(runtimeRoot) : null
+  const pidFile = runtimeRoot ? docServicePidPath(runtimeRoot) : ''
+  const pidFilePid = pidFile ? readPidFile(pidFile) : null
+  return {
+    backendPid: process.pid,
+    reused: lastReused || !!ds.reused,
+    ownedDocService,
+    ownedCallbackGateway,
+    target: ds,
+    docServiceSocket: socketMeta(sock),
+    callbackSocket: socketMeta(cb),
+    pidFilePid,
+    pidFileAlive: !!(pidFilePid && pidAlive(pidFilePid)),
+    socketListeners: sock ? findUnixSocketListeners(sock) : [],
+    runtimeRoot: runtimeRoot || '',
+    workRoot,
+  }
 }
 
 void started

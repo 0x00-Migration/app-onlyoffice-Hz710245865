@@ -21,6 +21,8 @@
   // Feature 5: two windows on the same document (co-editing).
   "multiple": true,
   "capabilities": { "open": ["onlyoffice-docs"] },
+  // Feature 5: another window of this app can ask to open the same document as a different editor.
+  "requests": ["open-document"],
   // optional: capabilities the app can run without; they are not imported statically but taken with
   // await import('acde:<name>'), which rejects where the platform lacks them.
   "optional": [],
@@ -28,6 +30,5 @@
   "services": [],
   // requests: the private requests the app accepts (another app calls open('onlyoffice-docs', { kind: '<name>' }));
   // schemes: the URL schemes whose links it opens (lower case, without the colon).
-  "requests": [],
   "schemes": []
 }

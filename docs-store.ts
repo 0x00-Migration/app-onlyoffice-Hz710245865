@@ -101,7 +101,32 @@ export function docKey(id: string, fileType: string, mtimeMs: number): string {
   return `d-${sanitizeId(id)}-${normalizeStoredType(fileType)}-${Math.round(mtimeMs)}`
 }
 
-export async function ensureDocument(idRaw: string, fileTypeRaw: string, templateRoot: string): Promise<DocInfo> {
+/** True when key maps to or matches the pattern for this document id/type. */
+export function keyBelongsToDocument(key: string, idRaw: string, fileTypeRaw: string): boolean {
+  const keyStr = String(key || '').trim()
+  if (!keyStr || keyStr.length > 200) return false
+  if (!/^d-[A-Za-z0-9_-]+-(docx|xlsx|pptx|pdf)-\d+$/.test(keyStr)) return false
+  const id = sanitizeId(idRaw)
+  const fileType = normalizeStoredType(fileTypeRaw)
+  const fileName = `${id}.${fileType}`
+  const mapped = fileNameForKey(keyStr)
+  if (mapped === fileName) return true
+  const prefix = `d-${id}-${fileType}-`
+  return keyStr.startsWith(prefix)
+}
+
+export function listRememberedKeys(): Record<string, string> {
+  const obj: Record<string, string> = {}
+  for (const [k, v] of keyToFile) obj[k] = v
+  return obj
+}
+
+export async function ensureDocument(
+  idRaw: string,
+  fileTypeRaw: string,
+  templateRoot: string,
+  preferredKey?: string | null,
+): Promise<DocInfo> {
   const id = sanitizeId(idRaw)
   const fileType = normalizeStoredType(fileTypeRaw)
   const fileName = `${id}.${fileType}`
@@ -113,6 +138,12 @@ export async function ensureDocument(idRaw: string, fileTypeRaw: string, templat
     await copyFile(tmpl, abs)
   }
   const st = await stat(abs)
+  // Prefer the live editing key from another window. forcesave/status:6 must
+  // keep that key; only a later cold open (no preferred key) uses new mtime.
+  if (preferredKey && keyBelongsToDocument(preferredKey, id, fileType)) {
+    rememberKey(preferredKey, fileName)
+    return { id, fileType, fileName, abs, mtimeMs: st.mtimeMs, key: preferredKey }
+  }
   const key = docKey(id, fileType, st.mtimeMs)
   rememberKey(key, fileName)
   return { id, fileType, fileName, abs, mtimeMs: st.mtimeMs, key }

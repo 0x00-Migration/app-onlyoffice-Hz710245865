@@ -17,7 +17,7 @@ cd app
 acdev dev
 ```
 
-`notes/env.sh` 会按仓库根设置 `ONLYOFFICE_WORK_ROOT` 和 `ONLYOFFICE_DS_ROOT`。本机若不用这份 env，也可以自己导出这两个变量，或把 `app/work-root.txt`、`app/ds-root.txt` 改成本机真实路径。这两个 txt 里若仍是云端的绝对路径且在本机不存在，后端会自动回退到仓库相对路径。
+`notes/env.sh` 会按仓库根设置 `ONLYOFFICE_WORK_ROOT` 和 `ONLYOFFICE_DS_ROOT`。本机若不用这份 env，也可以自己导出这两个变量，或把 `app/work-root.txt`、`app/ds-root.txt` 改成本机真实路径。这两个 txt 里若仍是云端的绝对路径且在本机不存在，后端会忽略它们。官方 Dopame OS 的 acdev 0.1.3 可能不会把这两个变量传进后端子进程；后端会从正在运行的文件向上查找 `vendor/documentserver-v10.0.0` 树或 `acde.config.jsonc`（`paths.ts`），应用文件在 `app/` 下或直接在仓库根都能解析。路径解析检查：`bun paths.check.ts`。
 
 应用后端启动时会：
 
@@ -25,10 +25,12 @@ acdev dev
 2. 在进程内拉起文档网关：优先监听 `ds-data/callback.sock`，处理 DocService 的文档下载（`/doc-store/...`）和保存回调（`/callback`）。
 3. 拉起官方 `DocService`（同一用户下的子进程，不是再开一个要人手工管的 TCP 服务）。优先通过 `app/ds-preload.so`（`LD_PRELOAD`）把 DocService 的 `18000` 监听改到 `ds-data/docservice.sock`，并把对 `127.0.0.1:18081` 的下载/回调连接改到 `callback.sock`。编辑器配置里的文档 URL / `callbackUrl` 对 DocService 仍写成 `http://127.0.0.1:18081/...`，由 preload 在进程内改写，应用后端自己的 `listen` 仍是 Dopame 的应用私有 AF_UNIX。
 4. 若 unix 监听失败（例如非 Linux、或没有可用的 preload），则自动回退：DocService 听 `127.0.0.1:18000`，回调网关额外听 `127.0.0.1:18081`。这仍由应用拉起，不必手工执行旧脚本。
+5. 拉起后等 DocService 真正开始监听，unix 和 TCP 共用同一个超时，默认 180 秒（QEMU TCG + 9p 下冷启动较慢，原先 20 秒不够）。socket 一就绪就继续。可用 `ONLYOFFICE_DOCSERVICE_LISTEN_TIMEOUT_MS` 覆盖。超时解析检查：`bun ds-host.check.ts`。
+6. 多个窗口：用 `docservice.start.lock` 串行启动；持锁后先探测已有的 DocService（socket 能接受请求，或 pid 文件里的进程仍是我们的 DocService），健康就复用，不删它的 socket。DocService 以 detached 方式拉起。运行时文件（socket、pid、锁、生成的配置）优先放 `ACDE_APP_DATA` 或 `ONLYOFFICE_RUNTIME_ROOT`，否则放 `ds-data/`。
 
 入口必须是 `/`（例如 `/?fileType=xlsx&id=work`）。不要把整页导航到非 `/` 的路径，否则会打到 Dopame 的 `80.sock`。
 
-`/api/health` 会返回 `docService.mode`（`unix` 或 `tcp`）。日志在 `ds-logs/docservice.out`、`ds-logs/ds-preload.log`。
+`/api/health` 会返回 `docService.mode`（`unix` 或 `tcp`），以及 backendPid、是否复用 / 拥有 DocService、socket inode、pid 文件、最近的编辑会话和 key，用来对照两个窗口是不是同一个 DocService、同一个文档 key。日志在 `ds-logs/docservice.out`、`ds-logs/ds-preload.log`。
 
 ## 前端体积
 

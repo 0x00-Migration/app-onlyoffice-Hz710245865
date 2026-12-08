@@ -1,41 +1,23 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
   ensureDocument,
   getDocsRoot,
   handleCallbackBody,
   initDocsStore,
+  keyBelongsToDocument,
+  listRememberedKeys,
 } from './docs-store'
-import { docServiceFetch, ensureDocService, getDocServiceTarget } from './ds-host'
-
-const here = path.dirname(fileURLToPath(import.meta.url))
-
-function resolveDsRoot(): string {
-  if (process.env.ONLYOFFICE_DS_ROOT) return path.resolve(process.env.ONLYOFFICE_DS_ROOT)
-  try {
-    const raw = readFileSync(path.join(here, 'ds-root.txt'), 'utf8').trim()
-    if (raw && existsSync(raw)) return path.resolve(raw)
-  } catch {
-    // fall through
-  }
-  return path.resolve(here, '../vendor/documentserver-v10.0.0/var/www/onlyoffice/documentserver')
-}
+import {
+  docServiceFetch,
+  ensureDocService,
+  getDocServiceDiagnostics,
+  getDocServiceTarget,
+} from './ds-host'
+import { resolveDsRoot, resolveWorkRoot } from './paths'
 
 const DS_ROOT = resolveDsRoot()
-
-function resolveWorkRoot(): string {
-  if (process.env.ONLYOFFICE_WORK_ROOT) return path.resolve(process.env.ONLYOFFICE_WORK_ROOT)
-  try {
-    const raw = readFileSync(path.join(here, 'work-root.txt'), 'utf8').trim()
-    if (raw && existsSync(raw)) return path.resolve(raw)
-  } catch {
-    // fall through
-  }
-  return path.resolve(here, '..')
-}
-
 const WORK_ROOT = resolveWorkRoot()
 initDocsStore(WORK_ROOT)
 const dsReady = ensureDocService({ workRoot: WORK_ROOT, dsRoot: DS_ROOT })
@@ -55,6 +37,161 @@ function rewriteRelativeUrls(html: string, baseDir: string): string {
     return `${attr}=${q}${resolveAgainst(baseDir, val)}${q}`
   })
 }
+
+
+const SECOND_WINDOW_SCRIPT = `<script>
+(function () {
+  if (window.__dopameSecondWindow) return;
+  window.__dopameSecondWindow = true;
+  window.__dopamePendingDoc = window.__dopamePendingDoc || null;
+  window.__dopameConfigSent = window.__dopameConfigSent || false;
+  window.__dopameResolveOpen = window.__dopameResolveOpen || null;
+
+  function docFromSearch() {
+    var p = new URLSearchParams(location.search);
+    return {
+      fileType: (p.get('fileType') || 'docx').toLowerCase(),
+      id: p.get('id') || 'work',
+      user: p.get('user') || 'tele',
+      key: p.get('key') || ''
+    };
+  }
+
+  function writeSearch(doc, reload) {
+    var cur = docFromSearch();
+    var fileType = (doc.fileType || cur.fileType || 'docx').toLowerCase();
+    var id = doc.id || cur.id || 'work';
+    var user = doc.user || cur.user || 'tele';
+    var key = doc.key || cur.key || '';
+    var p = new URLSearchParams(location.search);
+    p.set('fileType', fileType);
+    p.set('id', id);
+    p.set('user', user);
+    if (key) p.set('key', key); else p.delete('key');
+    var next = location.pathname + '?' + p.toString();
+    if (reload) location.replace(next);
+    else if (location.search !== '?' + p.toString()) history.replaceState(null, '', next);
+    return { fileType: fileType, id: id, user: user, key: key };
+  }
+
+  function applyDoc(doc) {
+    if (!doc) return;
+    window.__dopamePendingDoc = doc;
+    if (typeof window.__dopameResolveOpen === 'function') {
+      var resolve = window.__dopameResolveOpen;
+      window.__dopameResolveOpen = null;
+      resolve(doc);
+      return;
+    }
+    if (!window.__dopameConfigSent) {
+      writeSearch(doc, false);
+      return;
+    }
+    var cur = docFromSearch();
+    var fileType = (doc.fileType || cur.fileType || 'docx').toLowerCase();
+    var id = doc.id || cur.id || 'work';
+    var user = doc.user || cur.user || 'tele';
+    var key = doc.key || cur.key || '';
+    if (fileType === cur.fileType && id === cur.id && user === cur.user && key === (cur.key || '')) return;
+    writeSearch({ fileType: fileType, id: id, user: user, key: key }, true);
+  }
+
+  function peerUser(user) {
+    return user === 'bob' ? 'alice' : 'bob';
+  }
+
+  function setButtonText(text) {
+    var btn = document.getElementById('dopame-open-second');
+    if (btn) btn.textContent = text;
+  }
+
+  var openBusy = false;
+  function openSecondWindow() {
+    if (openBusy) return;
+    openBusy = true;
+    setButtonText('正在打开…');
+    var cur = docFromSearch();
+    var req = {
+      kind: 'open-document',
+      fileType: cur.fileType,
+      id: cur.id,
+      user: peerUser(cur.user)
+    };
+    var liveKey = window.__dopameDocKey || cur.key;
+    if (liveKey) req.key = liveKey;
+    function ok() { openBusy = false; setButtonText('已打开第二窗口'); }
+    function fail(err) {
+      openBusy = false;
+      var msg = err && err.message ? err.message : String(err);
+      setButtonText('开窗失败');
+      if (document.title) document.title = document.title + ' | open failed: ' + msg;
+    }
+    function callOpen(mod, withFlag) {
+      var open = mod.open || (mod.apps && mod.apps.open) || mod.default;
+      if (typeof open !== 'function') return Promise.reject(new Error('no open()'));
+      return withFlag ? open('onlyoffice-docs', req, { newWindow: true }) : open('onlyoffice-docs', req);
+    }
+    import('acde:open').then(function (m) { return callOpen(m, true); }).then(ok).catch(function () {
+      return import('acde:open').then(function (m) { return callOpen(m, false); }).then(ok);
+    }).catch(function () {
+      return import('acde:apps').then(function (m) { return callOpen(m, true); }).then(ok);
+    }).catch(function () {
+      return import('acde:apps').then(function (m) { return callOpen(m, false); }).then(ok);
+    }).catch(fail);
+  }
+
+  function mountButton() {
+    if (document.getElementById('dopame-open-second')) return;
+    var host = document.body || document.documentElement;
+    if (!host) return;
+    var btn = document.createElement('button');
+    btn.id = 'dopame-open-second';
+    btn.type = 'button';
+    btn.textContent = '再开一个窗口';
+    btn.style.cssText = 'position:fixed;z-index:2147483647;bottom:48px;left:12px;height:28px;padding:0 10px;border:0;border-radius:8px;background:#5b4bdb;color:#fff;font:12px/28px system-ui,sans-serif;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.25);';
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openSecondWindow();
+    }, true);
+    host.appendChild(btn);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountButton);
+  else mountButton();
+
+  document.addEventListener('keydown', function (ev) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && (ev.key === 'N' || ev.key === 'n')) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openSecondWindow();
+    }
+  }, true);
+
+  import('acde:window').then(function (m) {
+    var self = m.window || m.default;
+    if (!self) return;
+    if (typeof self.on === 'function') {
+      self.on('request', function (request) {
+        if (request && request.kind === 'open-document') applyDoc(request);
+      });
+      if (typeof self.shortcut === 'function') {
+        self.shortcut('ctrl+shift+n');
+        self.on('shortcut', function (e) {
+          if (e && (e.key === 'ctrl+shift+n' || (e.combo && e.combo === 'ctrl+shift+n'))) openSecondWindow();
+        });
+      }
+    }
+    if (typeof self.setMenus === 'function') {
+      self.setMenus([{
+        id: 'collab',
+        label: '协同',
+        items: [{ id: 'open-second', label: '在新窗口打开同一文档', shortcut: 'ctrl+shift+n', onSelect: openSecondWindow }]
+      }]);
+    }
+  }).catch(function () {});
+})();
+</script>`
+
 
 function injectEditorHtml(html: string, baseHref?: string): string {
   if (baseHref) {
@@ -82,6 +219,10 @@ function injectEditorHtml(html: string, baseHref?: string): string {
   if (!html.includes('__dopameEditorBoot')) {
     if (html.includes('</head>')) html = html.replace('</head>', EDITOR_BOOT_SCRIPT + '</head>')
     else html = EDITOR_BOOT_SCRIPT + html
+  }
+  if (!html.includes('__dopameSecondWindow')) {
+    if (html.includes('</head>')) html = html.replace('</head>', SECOND_WINDOW_SCRIPT + '</head>')
+    else html = SECOND_WINDOW_SCRIPT + html
   }
   return html
 }
@@ -197,6 +338,7 @@ const EDITOR_BOOT_SCRIPT = `<script>
   function sendConfig(config) {
     if (sent || !config) return;
     sent = true;
+    window.__dopameConfigSent = true;
     var origin = window.location.origin;
     if (config.editorConfig) {
       window.postMessage(JSON.stringify({ command: 'init', data: { config: config.editorConfig } }), origin);
@@ -214,6 +356,39 @@ const EDITOR_BOOT_SCRIPT = `<script>
       });
     }
   }
+  function applyPendingToSearch(doc) {
+    if (!doc) return;
+    var p = new URLSearchParams(location.search);
+    if (doc.fileType) p.set('fileType', String(doc.fileType).toLowerCase());
+    if (doc.id) p.set('id', doc.id);
+    if (doc.user) p.set('user', doc.user);
+    if (doc.key) p.set('key', doc.key);
+    var q = p.toString();
+    if (location.search !== '?' + q) history.replaceState(null, '', location.pathname + '?' + q);
+  }
+  function waitForOpenRequest(ms) {
+    if (window.__dopamePendingDoc) return Promise.resolve(window.__dopamePendingDoc);
+    var p = new URLSearchParams(location.search);
+    // Explicit deep-link or already carrying a live key: do not delay boot.
+    if (p.get('key') || (p.get('user') && p.get('user') !== 'tele') || (p.get('id') && p.get('id') !== 'work')) {
+      return Promise.resolve(null);
+    }
+    return new Promise(function (resolve) {
+      var done = false;
+      window.__dopameResolveOpen = function (doc) {
+        if (done) return;
+        done = true;
+        window.__dopameResolveOpen = null;
+        resolve(doc || null);
+      };
+      setTimeout(function () {
+        if (done) return;
+        done = true;
+        window.__dopameResolveOpen = null;
+        resolve(window.__dopamePendingDoc || null);
+      }, ms);
+    });
+  }
   window.addEventListener('message', function (ev) {
     if (ev.origin !== window.location.origin && ev.origin !== window.parentOrigin) return;
     var msg = ev.data;
@@ -221,7 +396,12 @@ const EDITOR_BOOT_SCRIPT = `<script>
       try { msg = JSON.parse(msg); } catch (e) { return; }
     }
     if (msg && msg.event === 'onAppReady') {
-      fetch('/api/editor-config' + location.search).then(function (r) { return r.json(); }).then(sendConfig).catch(function (err) {
+      // New windows opened via open-document: wait briefly for the request
+      // so we initialize once with the peer user + live key (no default then replace).
+      waitForOpenRequest(1000).then(function (doc) {
+        applyPendingToSearch(doc);
+        return fetch('/api/editor-config' + location.search).then(function (r) { return r.json(); });
+      }).then(sendConfig).catch(function (err) {
         document.title = 'boot error: ' + (err && err.message ? err.message : err);
       });
     }
@@ -263,7 +443,7 @@ const DOC_PROXY_PREFIXES = [
 
 const CACHE_ROOT =
   process.env.ONLYOFFICE_CACHE_ROOT ||
-  path.resolve(here, '../ds-data/cache/files')
+  path.join(WORK_ROOT, 'ds-data', 'cache', 'files')
 
 async function serveCacheFile(urlPath: string): Promise<Response | null> {
   const raw = decodeURIComponent(urlPath.split('?')[0])
@@ -334,21 +514,61 @@ function rewriteDocServiceUrls(text: string): string {
     .replace(/http:\/\/localhost(?!:18081)/g, 'http://acde.local')
 }
 
+const recentEditorSessions: Array<{
+  at: string
+  id: string
+  fileType: string
+  key: string
+  user: string
+  preferredKey: string | null
+  usedPreferredKey: boolean
+}> = []
+
+function rememberEditorSession(entry: (typeof recentEditorSessions)[number]) {
+  recentEditorSessions.unshift(entry)
+  if (recentEditorSessions.length > 12) recentEditorSessions.length = 12
+  try {
+    const file = path.join(WORK_ROOT, 'ds-data', 'docs', 'active-sessions.json')
+    const payload = {
+      updatedAt: new Date().toISOString(),
+      backendPid: process.pid,
+      sessions: recentEditorSessions,
+    }
+    // best-effort shared breadcrumb for ISO side-by-side compares
+    writeFileSync(file, JSON.stringify(payload, null, 2) + '\n')
+  } catch {
+    // ignore
+  }
+}
+
 async function editorConfig(url: URL) {
   const fileType = (url.searchParams.get('fileType') || 'docx').toLowerCase()
   const kind = editorKindFromFileType(fileType)
   const id = url.searchParams.get('id') || 'work'
-  const doc = await ensureDocument(id, fileType, DS_ROOT)
+  const preferredKeyRaw = (url.searchParams.get('key') || '').trim()
+  const preferredKey =
+    preferredKeyRaw && keyBelongsToDocument(preferredKeyRaw, id, fileType) ? preferredKeyRaw : null
+  const doc = await ensureDocument(id, fileType, DS_ROOT, preferredKey)
   // These URLs are consumed inside DocService; ds-hook.cjs serves /doc-store
   // from disk and handles /ds-callback in-process (no TCP fileserver).
   const docUrl = DOC_OPEN_URL_ORIGIN + '/doc-store/' + doc.fileName
+  const user = url.searchParams.get('user') || 'tele'
+  rememberEditorSession({
+    at: new Date().toISOString(),
+    id: doc.id,
+    fileType: doc.fileType,
+    key: doc.key,
+    user,
+    preferredKey: preferredKeyRaw || null,
+    usedPreferredKey: !!preferredKey,
+  })
   return {
     documentType: kind.type,
     document: {
       title: doc.fileName,
       url: docUrl,
       fileType: doc.fileType,
-      key: url.searchParams.get('key') || doc.key,
+      key: doc.key,
       permissions: { edit: true, download: true, print: true },
     },
     editorConfig: {
@@ -359,7 +579,7 @@ async function editorConfig(url: URL) {
         anonymous: { request: false, label: 'tele' },
         help: false,
       },
-      user: { id: url.searchParams.get('user') || 'tele', name: url.searchParams.get('user') || 'tele' },
+      user: { id: user, name: user },
     },
   }
 }
@@ -537,12 +757,33 @@ export default {
     if (p === '/api/health') {
       await dsReady
       const ds = getDocServiceTarget()
+      const diag = getDocServiceDiagnostics()
       return Response.json({
         ok: true,
         version: '10.0.0-169',
         dsRoot: DS_ROOT,
         workRoot: WORK_ROOT,
-        docService: { mode: ds.mode, origin: ds.origin, socket: ds.socket || null, pid: ds.pid || null },
+        backendPid: process.pid,
+        reusedDocService: diag.reused,
+        ownedDocService: diag.ownedDocService,
+        ownedCallbackGateway: diag.ownedCallbackGateway,
+        runtimeRoot: diag.runtimeRoot,
+        docService: {
+          mode: ds.mode,
+          origin: ds.origin,
+          socket: ds.socket || null,
+          pid: ds.pid || null,
+          reused: !!ds.reused,
+          owned: !!ds.owned,
+        },
+        sockets: {
+          docService: diag.docServiceSocket,
+          callback: diag.callbackSocket,
+        },
+        pidFile: { pid: diag.pidFilePid, alive: diag.pidFileAlive },
+        socketListeners: diag.socketListeners,
+        recentEditorSessions,
+        rememberedKeys: listRememberedKeys(),
         at: new Date().toISOString(),
       })
     }
