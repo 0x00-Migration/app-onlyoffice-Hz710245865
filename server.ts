@@ -15,7 +15,7 @@ import {
   getDocServiceDiagnostics,
   getDocServiceTarget,
 } from './ds-host'
-import { resolveDsRoot, resolveWorkRoot } from './paths'
+import { resolveDataRoot, resolveDsRoot, resolveWorkRoot } from './paths'
 
 const DS_ROOT = resolveDsRoot()
 const WORK_ROOT = resolveWorkRoot()
@@ -443,7 +443,7 @@ const DOC_PROXY_PREFIXES = [
 
 const CACHE_ROOT =
   process.env.ONLYOFFICE_CACHE_ROOT ||
-  path.join(WORK_ROOT, 'ds-data', 'cache', 'files')
+  path.join(resolveDataRoot(WORK_ROOT), 'ds-data', 'cache', 'files')
 
 async function serveCacheFile(urlPath: string): Promise<Response | null> {
   const raw = decodeURIComponent(urlPath.split('?')[0])
@@ -528,7 +528,7 @@ function rememberEditorSession(entry: (typeof recentEditorSessions)[number]) {
   recentEditorSessions.unshift(entry)
   if (recentEditorSessions.length > 12) recentEditorSessions.length = 12
   try {
-    const file = path.join(WORK_ROOT, 'ds-data', 'docs', 'active-sessions.json')
+    const file = path.join(resolveDataRoot(WORK_ROOT), 'ds-data', 'docs', 'active-sessions.json')
     const payload = {
       updatedAt: new Date().toISOString(),
       backendPid: process.pid,

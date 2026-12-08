@@ -17,8 +17,9 @@ try {
 
   function log(msg) {
     try {
-      if (!workRoot) return
-      fs.appendFileSync(path.join(workRoot, 'ds-logs', 'ds-hook.log'), new Date().toISOString() + ' ' + msg + '\n')
+      const logRoot = process.env.ONLYOFFICE_DATA_ROOT || workRoot
+      if (!logRoot) return
+      fs.appendFileSync(path.join(logRoot, 'ds-logs', 'ds-hook.log'), new Date().toISOString() + ' ' + msg + '\n')
     } catch (_) {}
   }
 
@@ -250,7 +251,7 @@ try {
   try {
     const fs = require('fs')
     const path = require('path')
-    const wr = process.env.ONLYOFFICE_WORK_ROOT
+    const wr = process.env.ONLYOFFICE_DATA_ROOT || process.env.ONLYOFFICE_WORK_ROOT
     if (wr) fs.appendFileSync(path.join(wr, 'ds-logs', 'ds-hook.log'), 'hook failed ' + err + '\n')
   } catch (_) {}
 }
