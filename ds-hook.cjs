@@ -89,14 +89,20 @@ try {
   function handleCallbackBody(raw) {
     let data = {}
     try { data = raw && raw.length ? JSON.parse(raw.toString('utf8')) : {} } catch (_) { data = {} }
-    try {
-      if (inboxDir) {
-        fs.mkdirSync(inboxDir, { recursive: true })
-        const name = Date.now() + '-' + Math.random().toString(16).slice(2) + '.json'
-        fs.writeFileSync(path.join(inboxDir, name), JSON.stringify(data))
-      }
-    } catch (e) { log('inbox write failed ' + e) }
-    ingestCallback(data)
+    // This process is the only committer. The inbox is a fallback for the
+    // app backends, used only when the commit here could not be done.
+    const done = ingestCallback(data)
+    if (!done) {
+      try {
+        if (inboxDir) {
+          fs.mkdirSync(inboxDir, { recursive: true })
+          const name = Date.now() + '-' + Math.random().toString(16).slice(2) + '.json'
+          const tmp = path.join(inboxDir, name + '.tmp')
+          fs.writeFileSync(tmp, JSON.stringify(data))
+          fs.renameSync(tmp, path.join(inboxDir, name))
+        }
+      } catch (e) { log('inbox write failed ' + e) }
+    }
     return Buffer.from('{"error":0}')
   }
 
@@ -110,18 +116,25 @@ try {
     return null
   }
 
-  function findLatestOutput(key) {
+  // The <key>_<n> suffix is random, so pick the newest output by mtime, and
+  // only of the document's own type (Download As PDF uses the same layout).
+  function findLatestOutput(key, ext) {
     const dataDir = path.join(cacheRoot, 'data')
     if (!fs.existsSync(dataDir)) return null
-    const names = fs.readdirSync(dataDir).filter(function (n) { return n === key || n.startsWith(key + '_') }).sort()
-    const wanted = ['output.docx', 'output.xlsx', 'output.pptx', 'output.pdf']
-    for (let i = names.length - 1; i >= 0; i--) {
+    const wanted = ext ? ['output.' + ext] : ['output.docx', 'output.xlsx', 'output.pptx']
+    let best = null
+    let bestMtime = -1
+    for (const n of fs.readdirSync(dataDir)) {
+      if (n !== key && !n.startsWith(key + '_')) continue
       for (const w of wanted) {
-        const p = path.join(dataDir, names[i], w)
-        if (fs.existsSync(p)) return p
+        const p = path.join(dataDir, n, w)
+        try {
+          const m = fs.statSync(p).mtimeMs
+          if (m > bestMtime) { best = p; bestMtime = m }
+        } catch (_) {}
       }
     }
-    return null
+    return best
   }
 
   function resolveCacheUrl(urlStr) {
@@ -142,21 +155,29 @@ try {
     return full
   }
 
+  // Returns true when the callback needs nothing more (committed, or nothing
+  // to commit); false when it should be retried by an app backend.
   function ingestCallback(data) {
-    if (!data || (data.status !== 2 && data.status !== 6) || !data.key) return
+    if (!data || (data.status !== 2 && data.status !== 6) || !data.key) return true
     try {
-      let src = data.url ? resolveCacheUrl(data.url) : null
-      if (!src || !fs.existsSync(src)) src = findLatestOutput(data.key)
       const name = fileNameForKey(data.key)
-      if (!src || !name || !docsRoot) return
+      if (!name || !docsRoot) { log('no file for key ' + data.key); return false }
+      const ext = path.extname(name).slice(1).toLowerCase()
+      let src = data.url ? resolveCacheUrl(data.url) : null
+      if (!src || !fs.existsSync(src)) src = findLatestOutput(data.key, ext)
+      if (!src) { log('no output for key ' + data.key); return false }
+      if (path.extname(src).slice(1).toLowerCase() !== ext) {
+        log('skip other format ' + src + ' for ' + name)
+        return true
+      }
       const dest = path.join(docsRoot, name)
       const srcStat = fs.statSync(src)
-      if (srcStat.size < 32) return
+      if (srcStat.size < 32) return false
       if (fs.existsSync(dest)) {
         const destStat = fs.statSync(dest)
         if (destStat.mtimeMs > srcStat.mtimeMs && destStat.size >= 32) {
           log('skip older source ' + name + ' key=' + data.key + ' status=' + data.status)
-          return
+          return true
         }
       }
       const tmp = dest + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(16).slice(2) + '.tmp'
@@ -164,10 +185,14 @@ try {
       if (fs.statSync(tmp).size >= 32) {
         fs.renameSync(tmp, dest)
         log('saved ' + name + ' from ' + src + ' key=' + data.key + ' status=' + data.status)
-      } else {
-        try { fs.unlinkSync(tmp) } catch (_) {}
+        try {
+          fs.appendFileSync(path.join(docsRoot, 'saves.log'), new Date().toISOString() + ' saved ' + name + ' from ' + src + ' key=' + data.key + ' status=' + data.status + ' by=ds-hook bytes=' + fs.statSync(dest).size + '\n')
+        } catch (_) {}
+        return true
       }
-    } catch (e) { log('ingest failed ' + e) }
+      try { fs.unlinkSync(tmp) } catch (_) {}
+      return false
+    } catch (e) { log('ingest failed ' + e); return false }
   }
 
   function serveDocStore(pathname) {
@@ -201,7 +226,29 @@ try {
           return mockResponse(200, { 'content-type': 'application/octet-stream' }, buf, cb)
         }
       }
-      if (listenSock && (t.port === listenPort || ((t.host === '127.0.0.1' || t.host === 'localhost') && t.port === listenPort))) {
+      // DocService builds absolute URLs from the page's host (http://acde.local/…)
+      // and sometimes fetches them itself (image by URL, cached files). The
+      // sandbox cannot resolve acde.local and has no port 80, so send those
+      // requests back to this DocService.
+      const selfTarget = t.port === listenPort ||
+        t.host === 'acde.local' ||
+        ((t.host === '127.0.0.1' || t.host === 'localhost') && t.port === 80)
+      if (selfTarget && !listenSock && t.port !== listenPort) {
+        const next = Object.assign({}, typeof url === 'object' && !url.href ? url : (opts || {}))
+        next.hostname = '127.0.0.1'
+        next.port = listenPort
+        delete next.host
+        if (typeof url === 'string') {
+          try {
+            const u = new URL(url)
+            next.path = u.pathname + u.search
+            next.protocol = 'http:'
+          } catch (_) {}
+          return orig.call(this, next, cb)
+        }
+        return orig.call(this, next, typeof url === 'function' ? url : cb)
+      }
+      if (listenSock && selfTarget) {
         const next = Object.assign({}, typeof url === 'object' && !url.href ? url : (opts || {}))
         next.socketPath = listenSock
         next.hostname = 'localhost'

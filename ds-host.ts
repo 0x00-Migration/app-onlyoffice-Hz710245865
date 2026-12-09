@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { handleCallbackBody, getDocsRoot } from './docs-store'
 import { open as fsOpen } from 'node:fs/promises'
 import http from 'node:http'
@@ -225,52 +226,99 @@ function writeOwner(runtimeRoot: string, info: Record<string, unknown>) {
 
 type LockHandle = { release: () => void }
 
-async function acquireStartLock(runtimeRoot: string, timeoutMs = 60_000): Promise<LockHandle> {
-  const lockFile = startLockPath(runtimeRoot)
-  mkdirSync(path.dirname(lockFile), { recursive: true })
+/** Random id of this backend; pids mean nothing across window sandboxes. */
+const SELF_ID = randomBytes(8).toString('hex')
+/** A start lock not renewed for this long was left by a killed window. */
+const START_LOCK_LEASE_MS = 20_000
+
+type LockHolder = { id: string; pid: number; ts: number }
+
+function readHolder(dir: string): LockHolder | null {
+  try {
+    const h = JSON.parse(readFileSync(path.join(dir, 'holder.json'), 'utf8')) as LockHolder
+    return h && typeof h.id === 'string' && typeof h.ts === 'number' ? h : null
+  } catch {
+    return null
+  }
+}
+
+function writeHolder(dir: string) {
+  const file = path.join(dir, 'holder.json')
+  const tmp = `${file}.${SELF_ID}.tmp`
+  writeFileSync(tmp, JSON.stringify({ id: SELF_ID, pid: process.pid, ts: Date.now() }))
+  renameSync(tmp, file)
+}
+
+/**
+ * Directory lock with a lease (each window is its own PID namespace, so the
+ * old "pid in a file" lock was never judged stale, and a window killed during
+ * the slow DocService start blocked every later start). The holder renews the
+ * lease while it waits for DocService to listen.
+ */
+export async function acquireStartLock(runtimeRoot: string, timeoutMs = docServiceListenTimeoutMs() + 60_000): Promise<LockHandle> {
+  const dir = startLockPath(runtimeRoot) + '.d'
+  mkdirSync(runtimeRoot, { recursive: true })
+  // Lock file of older builds: a plain file with a pid; always stale now.
+  try {
+    if (existsSync(startLockPath(runtimeRoot))) unlinkSync(startLockPath(runtimeRoot))
+  } catch {
+    // ignore
+  }
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
     try {
-      const fd = openSync(lockFile, 'wx')
-      try {
-        writeSync(fd, String(process.pid))
-      } catch {
-        // ignore
-      }
-      return {
-        release: () => {
+      mkdirSync(dir)
+      writeHolder(dir)
+      const renew = setInterval(() => {
+        const h = readHolder(dir)
+        if (h && h.id === SELF_ID) {
           try {
-            closeSync(fd)
+            writeHolder(dir)
           } catch {
             // ignore
           }
+        }
+      }, START_LOCK_LEASE_MS / 4)
+      return {
+        release: () => {
+          clearInterval(renew)
+          const h = readHolder(dir)
+          if (h && h.id !== SELF_ID) return
           try {
-            unlinkSync(lockFile)
+            rmSync(dir, { recursive: true, force: true })
           } catch {
             // ignore
           }
         },
       }
-    } catch {
-      try {
-        const holder = readPidFile(lockFile)
-        if (holder && !pidAlive(holder)) {
-          try {
-            unlinkSync(lockFile)
-          } catch {
-            // ignore
-          }
-          continue
-        }
-      } catch {
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : ''
+      if (code !== 'EEXIST') throw err
+      const h = readHolder(dir)
+      let stale = false
+      if (!h) {
         try {
-          unlinkSync(lockFile)
+          stale = Date.now() - statSync(dir).mtimeMs > 3_000
         } catch {
-          // ignore
+          stale = true
+        }
+      } else {
+        stale = Date.now() - h.ts > START_LOCK_LEASE_MS
+      }
+      if (stale) {
+        const again = readHolder(dir)
+        if ((again?.id ?? null) === (h?.id ?? null) && (again?.ts ?? 0) === (h?.ts ?? 0)) {
+          const trash = `${dir}.stale-${SELF_ID}-${Date.now()}`
+          try {
+            renameSync(dir, trash)
+            rmSync(trash, { recursive: true, force: true })
+          } catch {
+            // someone else broke it first
+          }
         }
         continue
       }
-      await new Promise((r) => setTimeout(r, 100))
+      await new Promise((r) => setTimeout(r, 200))
     }
   }
   throw new Error('timeout acquiring DocService start lock')
@@ -394,9 +442,9 @@ function isOurDocservice(pid: number, dsRoot: string): boolean {
   }
 }
 
-async function waitForUnix(sock: string, timeoutMs: number): Promise<boolean> {
+async function waitForUnix(sock: string, timeoutMs: number, gaveUp: () => boolean = () => false): Promise<boolean> {
   const start = Date.now()
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() - start < timeoutMs && !gaveUp()) {
     if (existsSync(sock)) {
       try {
         const res = await fetch('http://127.0.0.1/info', { unix: sock } as RequestInit & { unix: string })
@@ -416,9 +464,9 @@ async function waitForUnix(sock: string, timeoutMs: number): Promise<boolean> {
   return false
 }
 
-async function waitForTcp(origin: string, timeoutMs: number): Promise<boolean> {
+async function waitForTcp(origin: string, timeoutMs: number, gaveUp: () => boolean = () => false): Promise<boolean> {
   const start = Date.now()
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() - start < timeoutMs && !gaveUp()) {
     try {
       const res = await fetch(origin + '/info')
       if (res.status < 500) return true
@@ -573,7 +621,22 @@ async function spawnDocService(opts: {
     ONLYOFFICE_CALLBACK_SOCK: callbackSockPath(runtimeRoot),
     ONLYOFFICE_CALLBACK_PORT: '18081',
     ONLYOFFICE_RUNTIME_ROOT: runtimeRoot,
-    NODE_OPTIONS: `--require ${hook}`,
+    // Our hook replaces the runtime's listen hook (acde-listen.js). Two V8
+    // platform threads and two libuv threads: each window may hold at most
+    // 256 tasks (processes + threads) and x2t runs beside DocService.
+    NODE_OPTIONS: `--require ${hook} --v8-pool-size=2`,
+    UV_THREADPOOL_SIZE: '2',
+    NO_PROXY: '127.0.0.1,localhost,::1,acde.local',
+    no_proxy: '127.0.0.1,localhost,::1,acde.local',
+  }
+  // The sandbox sets HTTP(S)_PROXY / ALL_PROXY / NODE_USE_ENV_PROXY and that
+  // proxy refuses loopback; DocService only talks to itself and our hook.
+  delete env.BUN_OPTIONS
+  for (const k of Object.keys(env)) {
+    const upper = k.toUpperCase()
+    if (upper === 'HTTP_PROXY' || upper === 'HTTPS_PROXY' || upper === 'ALL_PROXY' || upper === 'NODE_USE_ENV_PROXY') {
+      delete env[k]
+    }
   }
   if (useUnix) {
     env.ONLYOFFICE_LISTEN_SOCK = sock
@@ -596,6 +659,22 @@ async function spawnDocService(opts: {
     detached: true,
   })
   child = proc
+  let exited = false
+  proc.once('exit', () => {
+    exited = true
+  })
+  // Without a listener a failed spawn (missing / non-executable binary) is
+  // an uncaught 'error' event and takes the whole backend down. Log it; the
+  // listen wait below then fails and the editor shows the error banner.
+  proc.on('error', (err) => {
+    try {
+      writeFileSync(logFile, `${new Date().toISOString()} docservice spawn error: ${err}\n`, { flag: 'a' })
+    } catch {
+      // ignore
+    }
+    console.error('[oo] DocService spawn error:', err)
+    exited = true
+  })
   try {
     proc.unref()
   } catch {
@@ -623,7 +702,8 @@ async function spawnDocService(opts: {
 
   const listenTimeoutMs = docServiceListenTimeoutMs()
   if (useUnix) {
-    const ok = await waitForUnix(sock, listenTimeoutMs)
+    // Stop waiting as soon as the process is gone (spawn error, crash).
+    const ok = await waitForUnix(sock, listenTimeoutMs, () => exited)
     if (ok) {
       target = {
         mode: 'unix',
@@ -645,7 +725,7 @@ async function spawnDocService(opts: {
     throw new Error('DocService did not listen on unix socket in time')
   }
 
-  const ok = await waitForTcp('http://127.0.0.1:18000', listenTimeoutMs)
+  const ok = await waitForTcp('http://127.0.0.1:18000', listenTimeoutMs, () => exited)
   if (!ok) {
     try {
       if (pid && pidAlive(pid)) process.kill(pid, 'SIGTERM')
@@ -660,50 +740,29 @@ async function spawnDocService(opts: {
   return target
 }
 
+/**
+ * Is a DocService already serving the shared socket? Decided by the socket
+ * alone: pids in docservice.pid come from another window's PID namespace and
+ * may name an unrelated process here.
+ */
 async function probeExistingDocService(
   runtimeRoot: string,
-  dsRoot: string,
+  _dsRoot: string,
 ): Promise<DocServiceTarget | null> {
   const sock = docServiceSockPath(runtimeRoot)
-  const pidFile = docServicePidPath(runtimeRoot)
-  const pid = readPidFile(pidFile)
-
-  if (pid && pidAlive(pid) && isOurDocservice(pid, dsRoot)) {
-    if (existsSync(sock) && (await waitForUnix(sock, 2000))) {
-      return {
-        mode: 'unix',
-        origin: 'http://127.0.0.1:18000',
-        socket: sock,
-        pid,
-        owned: false,
-        reused: true,
-      }
-    }
-  }
-
-  // Sock may still be healthy even if pid file is stale/missing.
-  if (existsSync(sock) && (await waitForUnix(sock, 1500))) {
-    const listeners = findUnixSocketListeners(sock)
-    const live = listeners.find((p) => isOurDocservice(p, dsRoot)) || listeners[0] || pid || undefined
+  if (existsSync(sock) && (await waitForUnix(sock, 2000))) {
     return {
       mode: 'unix',
       origin: 'http://127.0.0.1:18000',
       socket: sock,
-      pid: live,
+      pid: readPidFile(docServicePidPath(runtimeRoot)) || undefined,
       owned: false,
       reused: true,
     }
   }
-
-  // TCP fallback probe (manual/dev only).
+  // TCP fallback probe (manual/dev only; the port is per window netns).
   if (await waitForTcp('http://127.0.0.1:18000', 800)) {
-    return {
-      mode: 'tcp',
-      origin: 'http://127.0.0.1:18000',
-      pid: pid || undefined,
-      owned: false,
-      reused: true,
-    }
+    return { mode: 'tcp', origin: 'http://127.0.0.1:18000', owned: false, reused: true }
   }
   return null
 }
@@ -713,8 +772,15 @@ async function probeExistingDocService(
  * Uses a work/runtime-dir lock because acdev 0.1.3 starts one backend per window
  * and schema has no backend.lifetime=app.
  */
+let lastOpts: { workRoot: string; dsRoot: string } | null = null
+let lastStartError: { err: unknown; at: number } | null = null
+const START_RETRY_MS = 30_000
+
 export function ensureDocService(opts: { workRoot: string; dsRoot: string }): Promise<DocServiceTarget> {
+  lastOpts = opts
   if (startPromise) return startPromise
+  // After a failed start, do not respawn (and wait again) on every request.
+  if (lastStartError && Date.now() - lastStartError.at < START_RETRY_MS) return Promise.reject(lastStartError.err)
   startPromise = (async () => {
     const { workRoot, dsRoot } = opts
     const runtimeRoot = resolveRuntimeRoot(workRoot)
@@ -789,12 +855,57 @@ export function ensureDocService(opts: { workRoot: string; dsRoot: string }): Pr
     }
   })().catch((err) => {
     startPromise = null
+    lastStartError = { err, at: Date.now() }
     throw err
   })
   return startPromise
 }
 
-export function getDocServiceDiagnostics(): DocServiceDiagnostics {
+let recovering: Promise<DocServiceTarget> | null = null
+
+/**
+ * DocService lives in the sandbox of the window that started it and dies with
+ * that window. When the shared socket stops answering, start a new one here
+ * (the start lock makes sure only one window does). Unsaved co-editing state
+ * of the old instance is lost; the editor reloads from the last saved file.
+ */
+export function recoverDocService(): Promise<DocServiceTarget> {
+  if (recovering) return recovering
+  recovering = (async () => {
+    try {
+      const t = getDocServiceTarget()
+      if (t.mode === 'unix' && t.socket && (await unixSockAccepts(t.socket, 800))) return t
+      if (t.mode === 'tcp' && (await waitForTcp(t.origin, 800))) return t
+      if (!lastOpts) throw new Error('DocService was never started')
+      startPromise = null
+      lastStartError = null
+      started = false
+      ownedDocService = false
+      try {
+        const dataRoot = resolveDataRoot(lastOpts.workRoot)
+        writeFileSync(
+          path.join(dataRoot, 'ds-logs', 'docservice.out'),
+          `${new Date().toISOString()} DocService unreachable (socket ${t.socket || t.origin}); restarting from backendPid=${process.pid}
+`,
+          { flag: 'a' },
+        )
+      } catch {
+        // ignore
+      }
+      return await ensureDocService(lastOpts)
+    } finally {
+      recovering = null
+    }
+  })()
+  return recovering
+}
+
+/** Did this window's backend start the DocService that is serving now? */
+export function ownsDocService(): boolean {
+  return ownedDocService
+}
+
+export function getDocServiceDiagnostics(opts: { deep?: boolean } = {}): DocServiceDiagnostics {
   const workRoot = lastWorkRoot
   const runtimeRoot = lastRuntimeRoot || (workRoot ? resolveRuntimeRoot(workRoot) : '')
   const ds = getDocServiceTarget()
@@ -812,7 +923,8 @@ export function getDocServiceDiagnostics(): DocServiceDiagnostics {
     callbackSocket: socketMeta(cb),
     pidFilePid,
     pidFileAlive: !!(pidFilePid && pidAlive(pidFilePid)),
-    socketListeners: sock ? findUnixSocketListeners(sock) : [],
+    // Scanning /proc is synchronous and slow; only on request (?deep=1).
+    socketListeners: opts.deep && sock ? findUnixSocketListeners(sock) : [],
     runtimeRoot: runtimeRoot || '',
     workRoot,
   }

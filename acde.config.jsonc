@@ -12,7 +12,8 @@
   "entry": "/",
   "backend": {
     "entry": "server.ts",
-    "files": ["shell.html", "ds-root.txt", "work-root.txt", "ds-hook.cjs", "ds-preload.c", "ds-preload.so", "vendor/documentserver-v10.0.0"]
+    // dopame-boot.js / dopame-ui.js are read by server.ts at start and inlined into the editor page.
+    "files": ["shell.html", "ds-root.txt", "work-root.txt", "ds-hook.cjs", "ds-preload.c", "ds-preload.so", "dopame-boot.js", "dopame-ui.js", "vendor/documentserver-v10.0.0"]
   },
   // capabilities: the system features the app uses. "fs": true gives the app's private folder and the folders the user
   // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
@@ -20,12 +21,14 @@
   // (desktop, documents, downloads, music, pictures, videos).
   // Feature 5: two windows on the same document (co-editing).
   "multiple": true,
-  "capabilities": { "open": ["onlyoffice-docs"] },
+  // fs: File > Download As writes the exported docx/xlsx/pdf to the user's Downloads (or a place they pick).
+  // Optional, so the editor still starts where the platform does not grant it.
+  "capabilities": { "open": ["onlyoffice-docs"], "fs": { "roots": ["downloads", "documents"] } },
   // Feature 5: another window of this app can ask to open the same document as a different editor.
   "requests": ["open-document"],
   // optional: capabilities the app can run without; they are not imported statically but taken with
   // await import('acde:<name>'), which rejects where the platform lacks them.
-  "optional": [],
+  "optional": ["fs"],
   // services: desktop services the app uses (import 'acde:<name>'); not the name of a system module.
   "services": [],
   // requests: the private requests the app accepts (another app calls open('onlyoffice-docs', { kind: '<name>' }));

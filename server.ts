@@ -1,26 +1,51 @@
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
+  committedMtime,
   ensureDocument,
   getDocsRoot,
   handleCallbackBody,
+  importDocument,
   initDocsStore,
   keyBelongsToDocument,
+  listDocs,
   listRememberedKeys,
+  readLastDoc,
+  rememberLastDoc,
 } from './docs-store'
 import {
   docServiceFetch,
   ensureDocService,
   getDocServiceDiagnostics,
   getDocServiceTarget,
+  ownsDocService,
+  recoverDocService,
+  resolveRuntimeRoot,
 } from './ds-host'
-import { resolveDataRoot, resolveDsRoot, resolveWorkRoot } from './paths'
+import { resolveDataRoot, resolveDsRoot, resolveSidecar, resolveWorkRoot } from './paths'
 
 const DS_ROOT = resolveDsRoot()
 const WORK_ROOT = resolveWorkRoot()
 initDocsStore(WORK_ROOT)
-const dsReady = ensureDocService({ workRoot: WORK_ROOT, dsRoot: DS_ROOT })
+const DS_OPTS = { workRoot: WORK_ROOT, dsRoot: DS_ROOT }
+// Kick off the start now; dsReady() also retries after a failed start
+// (ensureDocService drops a rejected promise) and follows a recovery.
+void ensureDocService(DS_OPTS).catch((err) => console.error('[oo] DocService start failed:', err))
+function dsReady() {
+  return ensureDocService(DS_OPTS)
+}
+const RUNTIME_ROOT = resolveRuntimeRoot(WORK_ROOT)
+const DATA_ROOT = resolveDataRoot(WORK_ROOT)
+
+/** Page scripts live in their own files (listed in backend.files). */
+function loadPageScript(name: string): string {
+  const file = resolveSidecar(name)
+  if (!file) throw new Error(`${name} missing next to the backend (acde.config.jsonc backend.files)`)
+  return readFileSync(file, 'utf8').replace(/<\/script/gi, '<\\/script')
+}
+const BOOT_JS = loadPageScript('dopame-boot.js')
+const UI_JS = loadPageScript('dopame-ui.js')
 
 function resolveAgainst(baseDir: string, rel: string): string {
   if (!rel) return rel
@@ -39,161 +64,14 @@ function rewriteRelativeUrls(html: string, baseDir: string): string {
 }
 
 
-const SECOND_WINDOW_SCRIPT = `<script>
-(function () {
-  if (window.__dopameSecondWindow) return;
-  window.__dopameSecondWindow = true;
-  window.__dopamePendingDoc = window.__dopamePendingDoc || null;
-  window.__dopameConfigSent = window.__dopameConfigSent || false;
-  window.__dopameResolveOpen = window.__dopameResolveOpen || null;
 
-  function docFromSearch() {
-    var p = new URLSearchParams(location.search);
-    return {
-      fileType: (p.get('fileType') || 'docx').toLowerCase(),
-      id: p.get('id') || 'work',
-      user: p.get('user') || 'tele',
-      key: p.get('key') || ''
-    };
-  }
+type PageInit = { kind: string; lastDoc: { id: string; fileType: string } | null }
 
-  function writeSearch(doc, reload) {
-    var cur = docFromSearch();
-    var fileType = (doc.fileType || cur.fileType || 'docx').toLowerCase();
-    var id = doc.id || cur.id || 'work';
-    var user = doc.user || cur.user || 'tele';
-    var key = doc.key || cur.key || '';
-    var p = new URLSearchParams(location.search);
-    p.set('fileType', fileType);
-    p.set('id', id);
-    p.set('user', user);
-    if (key) p.set('key', key); else p.delete('key');
-    var next = location.pathname + '?' + p.toString();
-    if (reload) location.replace(next);
-    else if (location.search !== '?' + p.toString()) history.replaceState(null, '', next);
-    return { fileType: fileType, id: id, user: user, key: key };
-  }
+function scriptTag(js: string): string {
+  return `<script>${js}</script>`
+}
 
-  function applyDoc(doc) {
-    if (!doc) return;
-    window.__dopamePendingDoc = doc;
-    if (typeof window.__dopameResolveOpen === 'function') {
-      var resolve = window.__dopameResolveOpen;
-      window.__dopameResolveOpen = null;
-      resolve(doc);
-      return;
-    }
-    if (!window.__dopameConfigSent) {
-      writeSearch(doc, false);
-      return;
-    }
-    var cur = docFromSearch();
-    var fileType = (doc.fileType || cur.fileType || 'docx').toLowerCase();
-    var id = doc.id || cur.id || 'work';
-    var user = doc.user || cur.user || 'tele';
-    var key = doc.key || cur.key || '';
-    if (fileType === cur.fileType && id === cur.id && user === cur.user && key === (cur.key || '')) return;
-    writeSearch({ fileType: fileType, id: id, user: user, key: key }, true);
-  }
-
-  function peerUser(user) {
-    return user === 'bob' ? 'alice' : 'bob';
-  }
-
-  function setButtonText(text) {
-    var btn = document.getElementById('dopame-open-second');
-    if (btn) btn.textContent = text;
-  }
-
-  var openBusy = false;
-  function openSecondWindow() {
-    if (openBusy) return;
-    openBusy = true;
-    setButtonText('正在打开…');
-    var cur = docFromSearch();
-    var req = {
-      kind: 'open-document',
-      fileType: cur.fileType,
-      id: cur.id,
-      user: peerUser(cur.user)
-    };
-    var liveKey = window.__dopameDocKey || cur.key;
-    if (liveKey) req.key = liveKey;
-    function ok() { openBusy = false; setButtonText('已打开第二窗口'); }
-    function fail(err) {
-      openBusy = false;
-      var msg = err && err.message ? err.message : String(err);
-      setButtonText('开窗失败');
-      if (document.title) document.title = document.title + ' | open failed: ' + msg;
-    }
-    function callOpen(mod, withFlag) {
-      var open = mod.open || (mod.apps && mod.apps.open) || mod.default;
-      if (typeof open !== 'function') return Promise.reject(new Error('no open()'));
-      return withFlag ? open('onlyoffice-docs', req, { newWindow: true }) : open('onlyoffice-docs', req);
-    }
-    import('acde:open').then(function (m) { return callOpen(m, true); }).then(ok).catch(function () {
-      return import('acde:open').then(function (m) { return callOpen(m, false); }).then(ok);
-    }).catch(function () {
-      return import('acde:apps').then(function (m) { return callOpen(m, true); }).then(ok);
-    }).catch(function () {
-      return import('acde:apps').then(function (m) { return callOpen(m, false); }).then(ok);
-    }).catch(fail);
-  }
-
-  function mountButton() {
-    if (document.getElementById('dopame-open-second')) return;
-    var host = document.body || document.documentElement;
-    if (!host) return;
-    var btn = document.createElement('button');
-    btn.id = 'dopame-open-second';
-    btn.type = 'button';
-    btn.textContent = '再开一个窗口';
-    btn.style.cssText = 'position:fixed;z-index:2147483647;bottom:48px;left:12px;height:28px;padding:0 10px;border:0;border-radius:8px;background:#5b4bdb;color:#fff;font:12px/28px system-ui,sans-serif;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.25);';
-    btn.addEventListener('click', function (ev) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      openSecondWindow();
-    }, true);
-    host.appendChild(btn);
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountButton);
-  else mountButton();
-
-  document.addEventListener('keydown', function (ev) {
-    if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && (ev.key === 'N' || ev.key === 'n')) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      openSecondWindow();
-    }
-  }, true);
-
-  import('acde:window').then(function (m) {
-    var self = m.window || m.default;
-    if (!self) return;
-    if (typeof self.on === 'function') {
-      self.on('request', function (request) {
-        if (request && request.kind === 'open-document') applyDoc(request);
-      });
-      if (typeof self.shortcut === 'function') {
-        self.shortcut('ctrl+shift+n');
-        self.on('shortcut', function (e) {
-          if (e && (e.key === 'ctrl+shift+n' || (e.combo && e.combo === 'ctrl+shift+n'))) openSecondWindow();
-        });
-      }
-    }
-    if (typeof self.setMenus === 'function') {
-      self.setMenus([{
-        id: 'collab',
-        label: '协同',
-        items: [{ id: 'open-second', label: '在新窗口打开同一文档', shortcut: 'ctrl+shift+n', onSelect: openSecondWindow }]
-      }]);
-    }
-  }).catch(function () {});
-})();
-</script>`
-
-
-function injectEditorHtml(html: string, baseHref?: string): string {
+function injectEditorHtml(html: string, baseHref: string | undefined, init: PageInit): string {
   if (baseHref) {
     html = rewriteRelativeUrls(html, baseHref)
     if (!html.includes('<base ')) {
@@ -216,14 +94,17 @@ function injectEditorHtml(html: string, baseHref?: string): string {
       )
     }
   }
-  if (!html.includes('__dopameEditorBoot')) {
-    if (html.includes('</head>')) html = html.replace('</head>', EDITOR_BOOT_SCRIPT + '</head>')
-    else html = EDITOR_BOOT_SCRIPT + html
-  }
-  if (!html.includes('__dopameSecondWindow')) {
-    if (html.includes('</head>')) html = html.replace('</head>', SECOND_WINDOW_SCRIPT + '</head>')
-    else html = SECOND_WINDOW_SCRIPT + html
-  }
+  // Boot goes first in <head> (after <base>): it must run before any editor
+  // script reads location.search or the DOM APIs it patches. Replacement
+  // functions, not strings: the scripts contain "$" sequences.
+  const initJson = JSON.stringify(init).replace(/</g, '\\u003c')
+  const boot = scriptTag(`window.__dopameInit=${initJson};`) + scriptTag(BOOT_JS)
+  if (/<base [^>]*>/i.test(html)) html = html.replace(/(<base [^>]*>)/i, (m) => `${m}\n${boot}`)
+  else if (/<head[^>]*>/i.test(html)) html = html.replace(/(<head[^>]*>)/i, (m) => `${m}\n${boot}`)
+  else html = boot + html
+  const ui = scriptTag(UI_JS)
+  if (html.includes('</head>')) html = html.replace('</head>', () => ui + '</head>')
+  else html = ui + html
   return html
 }
 
@@ -234,180 +115,6 @@ const EDITOR_INDEX_PATHS = new Set([
   '/web-apps/apps/presentationeditor/main/index.html',
   '/web-apps/apps/pdfeditor/main/index.html',
 ])
-
-const EDITOR_BOOT_SCRIPT = `<script>
-(function () {
-  // Do not set AscNotLoadAllScript here: the min SDK calls pbk() to load
-  // the companion sdk-all.js. The flag means "already loaded" (DocsAPI
-  // preload). Setting it early skips sdk-all.js and the grid never starts.
-  if (window.__dopameEditorBoot) return;
-  window.__dopameEditorBoot = true;
-  window.parentOrigin = window.parentOrigin || window.location.origin;
-  // Shortcuts.js reads Asc.c_oAsc*ShortcutType during LeftMenu render,
-  // which can run before sdk-all is loaded. Stub so it does not crash;
-  // the real enums overwrite these once the SDK arrives.
-  window.Asc = window.Asc || {};
-  if (!window.Asc.c_oAscDocumentShortcutType) window.Asc.c_oAscDocumentShortcutType = {};
-  if (!window.Asc.c_oAscSpreadsheetShortcutType) window.Asc.c_oAscSpreadsheetShortcutType = {};
-  if (!window.Asc.c_oAscPresentationShortcutType) window.Asc.c_oAscPresentationShortcutType = {};
-  if (!window.Asc.c_oAscDiagramShortcutType) window.Asc.c_oAscDiagramShortcutType = {};
-  // Many common UI files do (window.DE || window.PE || window.SSE).
-  // Empty DE/PE stubs (class namespaces) would shadow the real app,
-  // apply the wrong locale keys, and crash Toolbar/Header onAppReady.
-  function __dopameRepairEditorNS() {
-    var q = '';
-    try { q = (new URLSearchParams(location.search).get('fileType') || 'docx').toLowerCase(); } catch (e) { q = 'docx'; }
-    var keep = /^(xls|xlsx|ods|csv|tsv|xlsm|xlt|xltx|xlsb)$/.test(q) ? 'SSE'
-             : /^(pps|ppsx|ppt|pptx|odp|pot|potx|pptm|ppsm)$/.test(q) ? 'PE'
-             : /^(pdf|djvu|xps|oxps)$/.test(q) ? 'PDFE' : 'DE';
-    ['DE','PE','SSE','PDFE','VE'].forEach(function (n) {
-      if (n === keep) return;
-      var a = window[n];
-      if (a && typeof a.getController !== 'function') {
-        try { delete window[n]; } catch (err) { window[n] = undefined; }
-      }
-    });
-  }
-  __dopameRepairEditorNS();
-  function __dopamePatchUpdateHint() {
-    if (!window.Common || !Common.UI || !Common.UI.Button || !Common.UI.Button.prototype) return;
-    if (Common.UI.Button.prototype.__dopameHintPatched) return;
-    var orig = Common.UI.Button.prototype.updateHint;
-    if (typeof orig !== 'function') return;
-    Common.UI.Button.prototype.updateHint = function (hint) {
-      if (hint == null) hint = '';
-      return orig.call(this, hint);
-    };
-    Common.UI.Button.prototype.__dopameHintPatched = true;
-  }
-  // MenuItem.setCaption does cmpEl.find('> a').contents().last()[0].textContent
-  // and throws if the item is not fully rendered (Spreadsheet Toolbar
-  // updateShortcutHints for Subscript/Superscript). That uncaught error
-  // is reported as changesError and the client closes the session (status 4).
-  function __dopamePatchMenuItem() {
-    if (!window.Common || !Common.UI || !Common.UI.MenuItem || !Common.UI.MenuItem.prototype) return;
-    if (Common.UI.MenuItem.prototype.__dopameCaptionPatched) return;
-    var orig = Common.UI.MenuItem.prototype.setCaption;
-    Common.UI.MenuItem.prototype.setCaption = function (caption) {
-      this.caption = caption;
-      if (!this.rendered || !this.cmpEl) return this;
-      var node = this.cmpEl.find('> a').contents().last()[0];
-      if (node) node.textContent = caption == null ? '' : caption;
-      return this;
-    };
-    Common.UI.MenuItem.prototype.__dopameCaptionPatched = true;
-    void orig;
-  }
-  __dopamePatchUpdateHint();
-  __dopamePatchMenuItem();
-  var __dopameRepairTimer = setInterval(function () {
-    __dopameRepairEditorNS();
-    __dopamePatchUpdateHint();
-    __dopamePatchMenuItem();
-  }, 20);
-  setTimeout(function () { clearInterval(__dopameRepairTimer); }, 30000);
-  function rewriteDsUrl(u) {
-    if (u && typeof u.href === 'string' && typeof u !== 'string') u = u.href;
-    if (typeof u !== 'string') return u;
-    try {
-      var parsed = new URL(u, window.location.href);
-      var host = parsed.hostname;
-      var port = parsed.port;
-      if (host === 'localhost' || host === '127.0.0.1' || port === '18000' || port === '80') {
-        if (port !== '18081') return parsed.pathname + parsed.search + parsed.hash;
-      }
-    } catch (e) {}
-    return u;
-  }
-  if (window.fetch) {
-    var _fetch = window.fetch.bind(window);
-    window.fetch = function (input, init) {
-      if (typeof input === 'string' || (input && typeof input.href === 'string' && !input.headers)) input = rewriteDsUrl(input);
-      else if (input && typeof input.url === 'string') input = new Request(rewriteDsUrl(input.url), input);
-      return _fetch(input, init);
-    };
-  }
-  if (window.XMLHttpRequest) {
-    var _open = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function () {
-      if (arguments.length > 1) arguments[1] = rewriteDsUrl(arguments[1]);
-      return _open.apply(this, arguments);
-    };
-  }
-  var sent = false;
-  function sendConfig(config) {
-    if (sent || !config) return;
-    sent = true;
-    window.__dopameConfigSent = true;
-    var origin = window.location.origin;
-    if (config.editorConfig) {
-      window.postMessage(JSON.stringify({ command: 'init', data: { config: config.editorConfig } }), origin);
-    }
-    if (config.document) {
-      if (config.document.key) window.__dopameDocKey = config.document.key;
-      window.postMessage(JSON.stringify({ command: 'openDocument', data: { doc: config.document } }), origin);
-    }
-    // Do not spam Command Service forcesave every 15s per window (error:4 noise).
-    // DocService autoAssembly + explicit save / pagehide beacon remain.
-    if (window.__dopameDocKey && !window.__dopamePageHideSave) {
-      window.__dopamePageHideSave = true;
-      window.addEventListener('pagehide', function () {
-        try { navigator.sendBeacon('/api/forcesave?key=' + encodeURIComponent(window.__dopameDocKey)); } catch (e) {}
-      });
-    }
-  }
-  function applyPendingToSearch(doc) {
-    if (!doc) return;
-    var p = new URLSearchParams(location.search);
-    if (doc.fileType) p.set('fileType', String(doc.fileType).toLowerCase());
-    if (doc.id) p.set('id', doc.id);
-    if (doc.user) p.set('user', doc.user);
-    if (doc.key) p.set('key', doc.key);
-    var q = p.toString();
-    if (location.search !== '?' + q) history.replaceState(null, '', location.pathname + '?' + q);
-  }
-  function waitForOpenRequest(ms) {
-    if (window.__dopamePendingDoc) return Promise.resolve(window.__dopamePendingDoc);
-    var p = new URLSearchParams(location.search);
-    // Explicit deep-link or already carrying a live key: do not delay boot.
-    if (p.get('key') || (p.get('user') && p.get('user') !== 'tele') || (p.get('id') && p.get('id') !== 'work')) {
-      return Promise.resolve(null);
-    }
-    return new Promise(function (resolve) {
-      var done = false;
-      window.__dopameResolveOpen = function (doc) {
-        if (done) return;
-        done = true;
-        window.__dopameResolveOpen = null;
-        resolve(doc || null);
-      };
-      setTimeout(function () {
-        if (done) return;
-        done = true;
-        window.__dopameResolveOpen = null;
-        resolve(window.__dopamePendingDoc || null);
-      }, ms);
-    });
-  }
-  window.addEventListener('message', function (ev) {
-    if (ev.origin !== window.location.origin && ev.origin !== window.parentOrigin) return;
-    var msg = ev.data;
-    if (typeof msg === 'string') {
-      try { msg = JSON.parse(msg); } catch (e) { return; }
-    }
-    if (msg && msg.event === 'onAppReady') {
-      // New windows opened via open-document: wait briefly for the request
-      // so we initialize once with the peer user + live key (no default then replace).
-      waitForOpenRequest(1000).then(function (doc) {
-        applyPendingToSearch(doc);
-        return fetch('/api/editor-config' + location.search).then(function (r) { return r.json(); });
-      }).then(sendConfig).catch(function (err) {
-        document.title = 'boot error: ' + (err && err.message ? err.message : err);
-      });
-    }
-  });
-})();
-</script>`
 
 function editorKindFromFileType(fileType: string): { type: string; path: string } {
   const t = (fileType || 'docx').toLowerCase()
@@ -432,6 +139,12 @@ const DOC_CALLBACK_URL = 'http://127.0.0.1:18081/callback'
 
 const DOC_PROXY_PREFIXES = [
   '/doc/',
+  // Image upload: sdkjs POSTs to ../../../../upload/<docId>. Without this
+  // the request got our 404 and the editor said "Image URL is incorrect".
+  '/upload/',
+  '/downloadfile/',
+  '/printfile/',
+  '/savefile/',
   '/downloadas',
   '/convert',
   '/convertservice.ashx',
@@ -488,7 +201,11 @@ async function proxyDocService(request: Request, url: URL): Promise<Response> {
     // Socket.IO will fall back to HTTP polling, which we can proxy.
     return new Response('websocket disabled', { status: 426 })
   }
-  await dsReady
+  try {
+    await dsReady()
+  } catch (err) {
+    return new Response('docservice not started: ' + (err instanceof Error ? err.message : String(err)), { status: 503 })
+  }
   const started = Date.now()
   const windowTag = proxyWindowTag(request, url)
   const sid = url.searchParams.get('sid') || ''
@@ -508,9 +225,14 @@ async function proxyDocService(request: Request, url: URL): Promise<Response> {
   })
   // Bun fetch may auto-decompress; force identity so Content-Encoding matches bytes we forward.
   headers.set('accept-encoding', 'identity')
-  headers.set('host', url.host || 'acde.local')
-  headers.set('x-forwarded-host', url.host || 'acde.local')
-  headers.set('x-forwarded-proto', url.protocol.replace(':', '') || 'http')
+  // The page is http://acde.local, but requests reach the backend with
+  // Host: localhost (no port). DocService builds absolute URLs (cache files,
+  // uploaded images, downloads) from these headers, and http://localhost/...
+  // fails in the page. ds-hook.cjs routes DocService's own fetches of
+  // acde.local back to itself.
+  headers.set('host', 'acde.local')
+  headers.set('x-forwarded-host', 'acde.local')
+  headers.set('x-forwarded-proto', 'http')
   const init: RequestInit = {
     method: request.method,
     headers,
@@ -529,7 +251,10 @@ async function proxyDocService(request: Request, url: URL): Promise<Response> {
     console.error(
       `[oo-proxy] window=${windowTag} sid=${sid || '-'} ${request.method} ${url.pathname} error=${msg} ms=${Date.now() - started}`,
     )
-    throw err
+    // The window whose sandbox held DocService was closed: start one here.
+    // The editor's own reconnect then lands on the new instance.
+    void recoverDocService().catch((e) => console.error('[oo-proxy] DocService recovery failed:', e))
+    return new Response('docservice unreachable, restarting', { status: 503 })
   }
   const outHeaders = new Headers()
   res.headers.forEach((value, key) => {
@@ -598,7 +323,15 @@ function rememberEditorSession(entry: (typeof recentEditorSessions)[number]) {
   }
 }
 
+/** Every window is the same Dopame login; extra windows are tele-xxxx. */
+function userName(id: string): string {
+  if (id === 'tele') return 'tele'
+  if (/^tele-[a-z0-9]+$/.test(id)) return 'tele（另一个窗口）'
+  return id
+}
+
 async function editorConfig(url: URL) {
+  await dsReady()
   const fileType = (url.searchParams.get('fileType') || 'docx').toLowerCase()
   const kind = editorKindFromFileType(fileType)
   const id = url.searchParams.get('id') || 'work'
@@ -609,7 +342,8 @@ async function editorConfig(url: URL) {
   // These URLs are consumed inside DocService; ds-hook.cjs serves /doc-store
   // from disk and handles /ds-callback in-process (no TCP fileserver).
   const docUrl = DOC_OPEN_URL_ORIGIN + '/doc-store/' + doc.fileName
-  const user = url.searchParams.get('user') || 'tele'
+  const user = (url.searchParams.get('user') || 'tele').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'tele'
+  rememberLastDoc(doc.id, doc.fileType)
   rememberEditorSession({
     at: new Date().toISOString(),
     id: doc.id,
@@ -622,7 +356,7 @@ async function editorConfig(url: URL) {
   return {
     documentType: kind.type,
     document: {
-      title: doc.fileName,
+      title: doc.title,
       url: docUrl,
       fileType: doc.fileType,
       key: doc.key,
@@ -635,12 +369,193 @@ async function editorConfig(url: URL) {
       customization: {
         anonymous: { request: false, label: 'tele' },
         help: false,
+        // Ctrl+S / the save button commit to disk at once (status 6), not
+        // only at the next autoAssembly tick.
+        forcesave: true,
       },
-      user: { id: user, name: user },
+      user: { id: user, name: userName(user) },
     },
   }
 }
 
+
+// ------------------------------------------------------------ app API ---
+
+const PEER_TTL_MS = 10_000
+const peersDir = path.join(RUNTIME_ROOT, 'peers')
+
+function writePeer(win: string, info: Record<string, unknown>) {
+  mkdirSync(peersDir, { recursive: true })
+  const file = path.join(peersDir, win + '.json')
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify({ ...info, ts: Date.now() }))
+  renameSync(tmp, file)
+}
+
+/** Editor windows (not host pages) with a fresh heartbeat, other than `self`. */
+function otherEditors(self: string): number {
+  let n = 0
+  let names: string[] = []
+  try {
+    names = readdirSync(peersDir)
+  } catch {
+    return 0
+  }
+  const now = Date.now()
+  for (const name of names) {
+    if (!name.endsWith('.json') || name === self + '.json') continue
+    try {
+      const peer = JSON.parse(readFileSync(path.join(peersDir, name), 'utf8')) as { ts?: number; role?: string }
+      if (peer.role === 'editor' && typeof peer.ts === 'number' && now - peer.ts < PEER_TTL_MS) n++
+    } catch {
+      // being written or gone
+    }
+  }
+  return n
+}
+
+function cleanWin(raw: string | null): string {
+  return (raw || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32)
+}
+
+/** forcesave, then wait until the file on disk is newer (or nothing to save). */
+async function flushDocument(key: string): Promise<{ error: number; saved: boolean; message?: string }> {
+  await dsReady()
+  const before = await committedMtime(key)
+  const res = await docServiceFetch('/command', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ c: 'forcesave', key }),
+  })
+  let error = -1
+  try {
+    error = Number(((await res.json()) as { error?: number }).error)
+  } catch {
+    // not JSON
+  }
+  // 4: no changes since the last save; 1: key unknown (nobody editing).
+  if (error !== 0) return { error, saved: false }
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if ((await committedMtime(key)) > before) return { error: 0, saved: true }
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return { error: 0, saved: false, message: 'forcesave sent, file not updated within 10s' }
+}
+
+const MAX_IMPORT_BYTES = 200 * 1024 * 1024
+
+async function handleAppApi(request: Request, url: URL): Promise<Response | null> {
+  const p = url.pathname
+  if (p === '/api/docs') {
+    return Response.json({ docs: await listDocs(20) })
+  }
+  if (p === '/api/import' && request.method === 'POST') {
+    try {
+      const len = Number(request.headers.get('content-length') || '0')
+      if (len > MAX_IMPORT_BYTES) return Response.json({ error: '文件太大（上限 200 MB）' }, { status: 413 })
+      const data = new Uint8Array(await request.arrayBuffer())
+      if (data.length > MAX_IMPORT_BYTES) return Response.json({ error: '文件太大（上限 200 MB）' }, { status: 413 })
+      return Response.json(await importDocument(url.searchParams.get('name') || '', data))
+    } catch (err) {
+      return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 })
+    }
+  }
+  if (p === '/api/peer') {
+    const win = cleanWin(url.searchParams.get('win'))
+    if (!win) return Response.json({ error: 'missing win' }, { status: 400 })
+    try {
+      writePeer(win, {
+        role: url.searchParams.get('role') === 'host' ? 'host' : 'editor',
+        key: (url.searchParams.get('key') || '').slice(0, 200),
+        backendPid: process.pid,
+      })
+    } catch (err) {
+      return Response.json({ error: String(err) }, { status: 500 })
+    }
+    return Response.json({ ok: true })
+  }
+  if (p === '/api/peers') {
+    const win = cleanWin(url.searchParams.get('win'))
+    return Response.json({ owned: ownsDocService(), others: otherEditors(win) })
+  }
+  if (p === '/api/flush') {
+    const key = url.searchParams.get('key') || ''
+    if (!key) return Response.json({ error: 'missing key' }, { status: 400 })
+    try {
+      return Response.json(await flushDocument(key))
+    } catch (err) {
+      return Response.json(
+        { error: -1, saved: false, message: err instanceof Error ? err.message : String(err) },
+        { status: 502 },
+      )
+    }
+  }
+  if (p === '/api/diag' && request.method === 'POST') {
+    const text = (await request.text()).slice(0, 20_000)
+    console.log('[oo-diag] ' + text)
+    try {
+      mkdirSync(path.join(DATA_ROOT, 'ds-logs'), { recursive: true })
+      writeFileSync(path.join(DATA_ROOT, 'ds-logs', 'diag.log'), new Date().toISOString() + ' ' + text + '\n', { flag: 'a' })
+    } catch {
+      // ignore
+    }
+    return Response.json({ ok: true })
+  }
+  return null
+}
+
+// Shown in the window that owns DocService after the user closed it while
+// other windows were still open (dopame-ui.js becomeHost). It keeps this
+// sandbox, and DocService with it, alive and closes itself once the last
+// editor window has gone and saved.
+const HOST_PAGE = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>ONLYOFFICE 文档服务</title>
+<style>body{margin:24px;font:14px/1.6 system-ui,sans-serif;color:#1f1d26;background:#f6f5fa}button{height:30px;padding:0 12px;border:0;border-radius:8px;background:#5b4bdb;color:#fff;cursor:pointer}</style>
+</head><body>
+<h3>这个窗口正在为其他 ONLYOFFICE 窗口保持文档服务</h3>
+<p>其他窗口全部关闭后，它会保存文档并自动关闭。请不要手动关闭它。</p>
+<p id="s">正在检查其他窗口…</p>
+<p><button id="back" type="button">在这里重新打开文档</button></p>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var win = q.get('win') || 'host';
+  var key = q.get('key') || '';
+  var s = document.getElementById('s');
+  var self = null;
+  var empty = 0;
+  var stopped = false;
+  document.getElementById('back').addEventListener('click', function () { stopped = true; location.replace('/'); });
+  import('acde:window').then(function (m) {
+    self = m.window || m.default;
+    try { if (self && self.hide) self.hide(); } catch (e) {}
+  }).catch(function () {});
+  function finish() {
+    s.textContent = '正在保存并关闭…';
+    var f = key ? fetch('/api/flush?key=' + encodeURIComponent(key), { method: 'POST' }).catch(function () {}) : Promise.resolve();
+    f.then(function () {
+      try { if (self && self.close) { self.close(); return; } } catch (e) {}
+      try { window.close(); } catch (e) {}
+    });
+  }
+  function tick() {
+    if (stopped) return;
+    fetch('/api/peer?win=' + encodeURIComponent(win) + '&role=host', { method: 'POST' }).catch(function () {});
+    fetch('/api/peers?win=' + encodeURIComponent(win)).then(function (r) { return r.json(); }).then(function (p) {
+      empty = p && p.others > 0 ? 0 : empty + 1;
+      s.textContent = '仍在编辑的其他窗口：' + (p ? p.others : '?');
+    }, function () { empty++; }).then(function () {
+      // Three empty checks (about 9 s) also give DocService time to send
+      // the final save of the last window.
+      if (empty >= 3) finish();
+      else setTimeout(tick, 3000);
+    });
+  }
+  tick();
+})();
+</script>
+</body></html>`
 
 const STATIC_PREFIXES = [
   '/web-apps',
@@ -796,13 +711,15 @@ export default {
     if (p === '/' || p === '/index.html') {
       // Document navigations to other paths may be sent to 80.sock, not the
       // app backend port. Serve the editor as the entry page `/` instead.
-      const fileType = (url.searchParams.get('fileType') || 'docx').toLowerCase()
+      // Without a query (dock icon, reopen) use the document opened last.
+      const lastDoc = url.search ? null : readLastDoc()
+      const fileType = (url.searchParams.get('fileType') || lastDoc?.fileType || 'docx').toLowerCase()
       const kind = editorKindFromFileType(fileType)
       const filePath = safeJoin(DS_ROOT, kind.path)
       if (!filePath) return new Response('not found', { status: 404 })
       try {
         const baseHref = kind.path.replace(/index\.html$/, '')
-        const html = injectEditorHtml(await readFile(filePath, 'utf8'), baseHref)
+        const html = injectEditorHtml(await readFile(filePath, 'utf8'), baseHref, { kind: kind.type, lastDoc })
         return new Response(html, {
           headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' },
         })
@@ -812,9 +729,13 @@ export default {
     }
 
     if (p === '/api/health') {
-      await dsReady
+      try {
+        await dsReady()
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 503 })
+      }
       const ds = getDocServiceTarget()
-      const diag = getDocServiceDiagnostics()
+      const diag = getDocServiceDiagnostics({ deep: url.searchParams.get('deep') === '1' })
       return Response.json({
         ok: true,
         version: '10.0.0-169',
@@ -846,14 +767,32 @@ export default {
     }
 
     if (p === '/api/editor-config') {
-      return Response.json(await editorConfig(url))
+      try {
+        return Response.json(await editorConfig(url))
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.error('[oo] editor-config failed:', msg)
+        return Response.json(
+          { error: `${msg}（日志：${path.join(DATA_ROOT, 'ds-logs', 'docservice.out')}）` },
+          { status: 503 },
+        )
+      }
+    }
+
+    const api = await handleAppApi(request, url)
+    if (api) return api
+
+    if (p === '/host') {
+      return new Response(HOST_PAGE, {
+        headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' },
+      })
     }
 
     if (p === '/api/forcesave') {
       const key = url.searchParams.get('key') || ''
       if (!key) return Response.json({ error: 'missing key' }, { status: 400 })
       try {
-        await dsReady
+        await dsReady()
         const res = await docServiceFetch('/command', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -930,7 +869,14 @@ export default {
       if (!filePath) return new Response('forbidden', { status: 403 })
       if (EDITOR_INDEX_PATHS.has(p)) {
         try {
-          const html = injectEditorHtml(await readFile(filePath, 'utf8'))
+          const kindType = p.includes('spreadsheeteditor')
+            ? 'cell'
+            : p.includes('presentationeditor')
+              ? 'slide'
+              : p.includes('pdfeditor')
+                ? 'pdf'
+                : 'word'
+          const html = injectEditorHtml(await readFile(filePath, 'utf8'), undefined, { kind: kindType, lastDoc: null })
           return new Response(html, {
             headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' },
           })
