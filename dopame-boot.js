@@ -135,7 +135,10 @@
     st.id = HIT_STYLE_ID;
     st.textContent =
       'section.box-controls::before,section.box-controls::after{pointer-events:none!important}' +
-      '[data-oo-pe~="b"]::before,[data-oo-pe~="a"]::after{pointer-events:none!important}';
+      '[data-oo-pe~="b"]::before,[data-oo-pe~="a"]::after{pointer-events:none!important}' +
+      // Floated dialog buttons inside a padded footer only hit-test on their
+      // lower part in the Dopame renderer; a stacking context fixes it.
+      '.asc-window .footer>.btn,.asc-window .footer>button{position:relative;z-index:1}';
     document.head.appendChild(st);
   }
   function blocksChildren(el, pseudo) {
@@ -520,9 +523,36 @@
   }
   if (window.fetch) {
     var _fetch = window.fetch.bind(window);
+    // A static GET at page load (seen: locale/en.json) occasionally never
+    // settles in this webview, and the editor waits on it forever with a
+    // skeleton. Time those out and retry; the same request then succeeds.
+    var staticGet = function (input, initArg) {
+      if (typeof input !== 'string' || !window.AbortController) return false;
+      if (initArg && ((initArg.method && initArg.method !== 'GET') || initArg.signal)) return false;
+      var path;
+      try { path = new URL(input, window.location.href); } catch (e) { return false; }
+      if (path.origin !== window.location.origin) return false;
+      return /^\/(web-apps|sdkjs|fonts)\//.test(path.pathname) && /\.(json|js|css)$/.test(path.pathname);
+    };
+    var fetchRetry = function (input, initArg, left) {
+      var ctl = new AbortController();
+      var timer = setTimeout(function () { ctl.abort(); }, 12000);
+      var opts = {};
+      for (var k in (initArg || {})) opts[k] = initArg[k];
+      opts.signal = ctl.signal;
+      return _fetch(input, opts).then(function (r) { clearTimeout(timer); return r; }, function (err) {
+        clearTimeout(timer);
+        if (left > 0 && ctl.signal.aborted) {
+          if (diag.errors.length < 20) diag.errors.push('fetch retry ' + input);
+          return fetchRetry(input, initArg, left - 1);
+        }
+        throw err;
+      });
+    };
     window.fetch = function (input, initArg) {
       if (typeof input === 'string' || (input && typeof input.href === 'string' && !input.headers)) input = rewriteDsUrl(input);
       else if (input && typeof input.url === 'string') input = new Request(rewriteDsUrl(input.url), input);
+      if (staticGet(input, initArg)) return fetchRetry(input, initArg, 2);
       return _fetch(input, initArg);
     };
   }
@@ -605,6 +635,7 @@
       try { msg = JSON.parse(msg); } catch (e) { return; }
     }
     if (msg && msg.event === 'onAppReady') {
+      window.__dopameAppReady = true;
       // New windows opened via open-document: wait briefly for the request
       // so we initialize once with the peer user + live key (no default then replace).
       waitForOpenRequest(1000).then(function (doc) {
@@ -620,4 +651,17 @@
       });
     }
   });
+  // Last resort for a load that still stalls: reload once. The flag lives in
+  // the query string so it survives the reload without storage APIs.
+  setTimeout(function () {
+    if (window.__dopameAppReady) return;
+    var q = new URLSearchParams(location.search);
+    if (q.get('reload') === '1') {
+      banner('编辑器加载超时，请关闭窗口后重新打开。');
+      return;
+    }
+    sendDiag('stall-reload');
+    q.set('reload', '1');
+    setTimeout(function () { location.replace('/?' + q.toString()); }, 300);
+  }, 45000);
 })();

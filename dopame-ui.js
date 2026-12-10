@@ -111,9 +111,23 @@
     function p(n) { return (n < 10 ? '0' : '') + n; }
     return '' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
   }
+  // A full page load restarts this window's backend, and with it the
+  // callback socket DocService posts "user left" to when this backend owns
+  // it. A callback lost in that gap makes DocService warn every other
+  // window ("could not be saved"). So leave the co-editing session first,
+  // while the socket is still served, then navigate.
+  function leaveEditor() {
+    var api = window.editor || (window.Asc && window.Asc.editor);
+    try {
+      if (api && typeof api.asc_coAuthoringDisconnect === 'function') api.asc_coAuthoringDisconnect();
+      else return Promise.resolve();
+    } catch (e) { return Promise.resolve(); }
+    return new Promise(function (resolve) { setTimeout(resolve, 2000); });
+  }
+  window.__dopameLeaveEditor = leaveEditor;
   function go(doc) {
     toast('正在保存当前文档…', 15000);
-    flush(10000).then(function () {
+    flush(10000).then(leaveEditor).then(function () {
       writeSearch({ fileType: doc.fileType, id: doc.id, user: docFromSearch().user }, true);
     });
   }
@@ -294,15 +308,19 @@
   beat();
   setInterval(beat, 3000);
 
+  // hide() is not kept across the page load below (the host page comes up
+  // visible again), so minimize, and the host page minimizes itself too.
+  function tuckAway(self) {
+    try {
+      if (self && typeof self.minimize === 'function') Promise.resolve(self.minimize()).catch(function () {});
+      else if (self && typeof self.hide === 'function') self.hide();
+    } catch (e) {}
+  }
   function becomeHost(self) {
     beating = false;
-    try {
-      if (self && typeof self.hide === 'function') self.hide();
-      else if (self && typeof self.minimize === 'function') self.minimize();
-    } catch (e) {
-      try { self.minimize(); } catch (e2) {}
-    }
-    location.replace('/host?win=' + encodeURIComponent(winId) + '&key=' + encodeURIComponent(currentKey()));
+    tuckAway(self);
+    var target = '/host?win=' + encodeURIComponent(winId) + '&key=' + encodeURIComponent(currentKey());
+    leaveEditor().then(function () { location.replace(target); });
   }
 
   function setMenus(self) {
@@ -344,16 +362,36 @@
         if (request && request.kind === 'open-document') applyDoc(request);
       });
       try {
+        // The platform waits at most 3 seconds for an answer, then closes
+        // anyway, so answer "keep" at once, save, and then either turn into
+        // the host page or close with self.close() (which skips beforeclose).
+        var closing = false;
         self.on('beforeclose', function () {
-          return flush(9000).then(function () {
-            return withTimeout(fetch('/api/peers?win=' + winId).then(function (r) { return r.json(); }), 3000, null);
-          }).then(function (p) {
-            if (p && p.owned && p.others > 0) {
-              becomeHost(self);
-              return false;
-            }
-            return true;
-          }, function () { return true; });
+          if (closing) return true; // second click while saving: close now
+          closing = true;
+          var t0 = Date.now();
+          // Answer at once (the page may be busy for a while after typing),
+          // then give the editor a moment to send what was just typed.
+          setTimeout(function () {
+            withTimeout(fetch('/api/peers?win=' + winId).then(function (r) { return r.json(); }), 5000, null).then(function (p) {
+              var host = !!(p && p.owned && p.others > 0);
+              try {
+                fetch('/api/diag', { method: 'POST', headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ tag: 'beforeclose', win: winId, peers: p, ms: Date.now() - t0, host: host }) }).catch(function () {});
+              } catch (e) {}
+              if (host) {
+                beating = false;
+                tuckAway(self);
+              } else {
+                toast('正在保存…', 12000);
+              }
+              flush(9000).then(function () {
+                if (host) { becomeHost(self); return; }
+                try { self.close(); } catch (e) { closing = false; }
+              });
+            });
+          }, 1000);
+          return false;
         });
       } catch (e) {}
     }

@@ -529,7 +529,17 @@ const HOST_PAGE = `<!doctype html>
   document.getElementById('back').addEventListener('click', function () { stopped = true; location.replace('/'); });
   import('acde:window').then(function (m) {
     self = m.window || m.default;
-    try { if (self && self.hide) self.hide(); } catch (e) {}
+    // hide() does not stick on this platform; minimize does, but not while
+    // the window is still coming up, so try again a few times.
+    [0, 600, 1500, 3000, 6000].forEach(function (ms) {
+      setTimeout(function () {
+        try {
+          if (!self || self.state === 'minimized') return;
+          if (self.minimize) Promise.resolve(self.minimize()).catch(function () {});
+          else if (self.hide) self.hide();
+        } catch (e) {}
+      }, ms);
+    });
   }).catch(function () {});
   function finish() {
     s.textContent = '正在保存并关闭…';

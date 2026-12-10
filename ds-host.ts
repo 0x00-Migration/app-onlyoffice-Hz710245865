@@ -216,9 +216,22 @@ function readPidFile(pidFile: string): number | null {
   }
 }
 
+/**
+ * This window sandbox's network namespace. A page load restarts the backend
+ * but keeps the sandbox (and the DocService running in it), so ownership is
+ * recorded per sandbox, not per backend process.
+ */
+const SELF_NETNS = (() => {
+  try {
+    return readlinkSync('/proc/self/ns/net')
+  } catch {
+    return ''
+  }
+})()
+
 function writeOwner(runtimeRoot: string, info: Record<string, unknown>) {
   try {
-    writeFileSync(ownerPath(runtimeRoot), JSON.stringify({ ...info, at: new Date().toISOString() }, null, 2) + '\n')
+    writeFileSync(ownerPath(runtimeRoot), JSON.stringify({ ...info, netNs: SELF_NETNS, at: new Date().toISOString() }, null, 2) + '\n')
   } catch {
     // ignore
   }
@@ -994,7 +1007,15 @@ export function recoverDocService(): Promise<DocServiceTarget> {
 
 /** Did this window's backend start the DocService that is serving now? */
 export function ownsDocService(): boolean {
-  return ownedDocService
+  if (ownedDocService) return true
+  // Started by an earlier backend of this same window (before a page load).
+  if (!SELF_NETNS || !lastRuntimeRoot) return false
+  try {
+    const owner = JSON.parse(readFileSync(ownerPath(lastRuntimeRoot), 'utf8')) as { netNs?: string }
+    return owner.netNs === SELF_NETNS
+  } catch {
+    return false
+  }
 }
 
 export function getDocServiceDiagnostics(opts: { deep?: boolean } = {}): DocServiceDiagnostics {
