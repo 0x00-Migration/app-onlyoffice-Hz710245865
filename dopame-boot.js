@@ -118,6 +118,146 @@
     diag.probes.mouseWhich = 'error: ' + (e && e.message);
   }
 
+  // Hit testing. The Dopame webview hit-tests an absolutely positioned
+  // ::before / ::after above its parent's in-flow children even where they
+  // are painted on top (Chrome puts the later positioned children above it).
+  // The toolbar's rounded background is such a layer: every click on the
+  // font, size, style, table and image dropdowns landed on
+  // section.box-controls instead, so none of them opened (CES 2026-12-10,
+  // elementFromPoint inside the toolbar returned the section itself).
+  // Decorative layers never need clicks: let them through. Fixed rule for
+  // the known one, plus a scan for others in dialogs and the other editors.
+  var HIT_STYLE_ID = 'oo-hit-fix';
+  diag.probes.hitFix = [];
+  function ensureHitStyle() {
+    if (document.getElementById(HIT_STYLE_ID) || !document.head) return;
+    var st = document.createElement('style');
+    st.id = HIT_STYLE_ID;
+    st.textContent =
+      'section.box-controls::before,section.box-controls::after{pointer-events:none!important}' +
+      '[data-oo-pe~="b"]::before,[data-oo-pe~="a"]::after{pointer-events:none!important}';
+    document.head.appendChild(st);
+  }
+  function blocksChildren(el, pseudo) {
+    var c = getComputedStyle(el, pseudo);
+    if (!c || !c.content || c.content === 'none' || c.content === 'normal') return false;
+    if (c.pointerEvents === 'none') return false;
+    if (c.position !== 'absolute' && c.position !== 'fixed') return false;
+    var w = parseFloat(c.width) || 0, h = parseFloat(c.height) || 0;
+    return w * h >= 400;
+  }
+  function scanHits(root) {
+    try {
+      ensureHitStyle();
+      var list = (root && root.querySelectorAll) ? root.querySelectorAll('*') : [];
+      var els = root && root.nodeType === 1 ? [root].concat(Array.prototype.slice.call(list)) : Array.prototype.slice.call(list);
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!el.firstElementChild) continue; // only layers that sit over child elements
+        var mark = el.getAttribute('data-oo-pe') || '';
+        if (mark.indexOf('b') < 0 && blocksChildren(el, '::before')) mark += ' b';
+        if (mark.indexOf('a') < 0 && blocksChildren(el, '::after')) mark += ' a';
+        if (mark && mark !== (el.getAttribute('data-oo-pe') || '')) {
+          el.setAttribute('data-oo-pe', mark.trim());
+          if (diag.probes.hitFix.length < 20) {
+            diag.probes.hitFix.push(el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') +
+              (typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : '') +
+              ':' + mark.trim());
+          }
+        }
+      }
+    } catch (e) {
+      diag.probes.hitFixError = String(e && e.message);
+    }
+  }
+  // Lost mouseup. On the table size grid (Insert > Table) the webview sent
+  // mouseup/click to <html> at the screen origin (clientX 0, clientY -74 =
+  // minus the page's offset) instead of where the button went down, so the
+  // grid never saw its click and no table was inserted (CES 2026-12-10).
+  // A release outside the page right after a press inside it is repaired:
+  // replayed on the pressed element at the press position.
+  diag.probes.mouseupRepair = 0;
+  try {
+    var lastDown = null;
+    var replaying = false;
+    var offPage = function (e) {
+      return !replaying && lastDown && e.clientX <= 0 && e.clientY < 0 &&
+        (Date.now() - lastDown.at) < 1500 && lastDown.el && lastDown.el.isConnected;
+    };
+    var bogus = function (e) {
+      return offPage(e) && e.target === document.documentElement;
+    };
+    // The same jump also sends mousemove / mouseout (jQuery's mouseleave) at
+    // the screen origin first; the grid treats that as leaving and resets to
+    // 0 x 0, and inserting a 0 x 0 table crashed sdkjs ("reading 'zB'").
+    // Swallow those too while the press is being repaired.
+    ['mousemove', 'mouseout', 'mouseover', 'mouseleave', 'mouseenter',
+     'pointermove', 'pointerout', 'pointerover', 'pointerleave', 'pointerenter'].forEach(function (type) {
+      window.addEventListener(type, function (e) {
+        if (offPage(e)) e.stopImmediatePropagation();
+      }, true);
+    });
+    var replay = function (type, e) {
+      var init = {
+        bubbles: true, cancelable: true, view: window, detail: type === 'click' ? 1 : 0,
+        clientX: lastDown.x, clientY: lastDown.y, screenX: lastDown.sx, screenY: lastDown.sy,
+        button: e.button, buttons: 0, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey
+      };
+      replaying = true;
+      try { lastDown.el.dispatchEvent(new MouseEvent(type, init)); } finally { replaying = false; }
+    };
+    window.addEventListener('mousedown', function (e) {
+      if (replaying) return;
+      lastDown = { el: e.target, x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY, at: Date.now() };
+    }, true);
+    window.addEventListener('mouseup', function (e) {
+      if (!bogus(e)) return;
+      e.stopImmediatePropagation();
+      replay('mouseup', e);
+      lastDown.repairedUp = true;
+      diag.probes.mouseupRepair++;
+    }, true);
+    window.addEventListener('click', function (e) {
+      if (!bogus(e) || !lastDown.repairedUp) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      replay('click', e);
+      lastDown = null;
+    }, true);
+  } catch (e) {
+    diag.probes.mouseupRepair = 'error: ' + (e && e.message);
+  }
+
+  try {
+    if (document.head) ensureHitStyle();
+    else document.addEventListener('DOMContentLoaded', ensureHitStyle);
+    var hitTimer = null, pending = [];
+    var flush = function () {
+      hitTimer = null;
+      var roots = pending; pending = [];
+      for (var i = 0; i < roots.length; i++) if (roots[i].isConnected) scanHits(roots[i]);
+    };
+    var startObserver = function () {
+      scanHits(document.body);
+      new MutationObserver(function (ms) {
+        for (var i = 0; i < ms.length; i++) {
+          for (var j = 0; j < ms[i].addedNodes.length; j++) {
+            var n = ms[i].addedNodes[j];
+            if (n.nodeType === 1 && pending.length < 200) pending.push(n);
+          }
+        }
+        if (pending.length && !hitTimer) hitTimer = setTimeout(flush, 400);
+      }).observe(document.body, { childList: true, subtree: true });
+      // Editor chrome is built in steps after load.
+      setTimeout(function () { scanHits(document.body); }, 3000);
+      setTimeout(function () { scanHits(document.body); }, 15000);
+    };
+    if (document.body) startObserver();
+    else document.addEventListener('DOMContentLoaded', startObserver);
+  } catch (e) {
+    diag.probes.hitFixError = String(e && e.message);
+  }
+
   // Per-element fallback for the alert buttons: give the attribute map a
   // named property, independent of the prototype polyfill above.
   function fixAttr(el, name) {

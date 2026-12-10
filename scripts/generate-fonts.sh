@@ -43,3 +43,15 @@ echo "Generating presentation themes..."
   --postfix="android" \
   --params="280,224"
 echo "themes done"
+
+# The official postinst (usr/bin/documentserver-generate-allfonts.sh) also
+# rebuilds the converter's JS code caches after the fonts; without
+# sdkjs/*/sdk-all.cache the spreadsheet assembly in x2t failed on every save
+# ("TypeError: Cannot read property 'length' of null", DoctRenderer error
+# "open"), so edits to xlsx never reached the file (CES 2026-12-10).
+echo "Generating js caches..."
+( cd "$DIR/server/FileConverter/bin" && ./x2t -create-js-cache )
+for t in word cell slide; do
+  test -s "$DIR/sdkjs/$t/sdk-all.cache" || { echo "missing $DIR/sdkjs/$t/sdk-all.cache" >&2; exit 1; }
+done
+echo "js caches done"
